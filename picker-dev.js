@@ -10,7 +10,9 @@
   if (window.lampa_picker_loaded) return;
   window.lampa_picker_loaded = true;
 
-  var VERSION = '0.13.6-dev';
+  var VERSION = '0.14.0-dev';
+  // Контрольная точка A: семейный конвейер заблокирован до нового фильтра и изоляции данных.
+  var FAMILY_STAGE_A = true;
   // Тестовая сборка (picker-dev.js): видна в меню, чтобы не перепутать с рабочей
   var DEV = /-dev$/.test(VERSION);
   var TITLE = 'Что посмотреть' + (DEV ? ' (dev)' : '');
@@ -2607,8 +2609,13 @@
 
   function run(ans, h) {
     h = h || {};
+    ans = normalizeAnswers(ans);
+    // Включая прямой публичный API run(): ни одного семейного запроса/записи в A.
+    var blocked = firstMissingAnswer(ans) !== -1 ? 'answers' : (FAMILY_STAGE_A && ans.company === 'kids' ? 'family_stage_a' : null);
+    if (blocked) { if (h.error) h.error(blocked); return; }
     var token = ++runToken;
-    var alive = function () { return token === runToken; };
+    var owner = String(profileId());
+    var alive = function () { return token === runToken && owner === String(profileId()); };
     var started = now();
     var lastProgress = started, lastOks = Net.oks;
     var poke = function () { lastProgress = now(); };
@@ -2638,7 +2645,12 @@
     };
     // Каждую секунду: пришёл ли ответ TMDB или начался новый этап. Тишина 20 с или 90 с всего — ошибка
     var watchdog = setInterval(function () {
-      if (finished || !alive()) { clearInterval(watchdog); return; }
+      if (finished || token !== runToken) { clearInterval(watchdog); return; }
+      if (!alive()) {
+        clearInterval(watchdog); finished = true; cancelRun();
+        if (h.error) { try { h.error('profile_changed'); } catch (e) { noteError('run.profile ui', e); } }
+        return;
+      }
       if (Net.oks !== lastOks) { lastOks = Net.oks; poke(); }
       var t = now();
       if (t - lastProgress > RUN_SILENCE || t - started > RUN_HARD_LIMIT) {
@@ -3773,15 +3785,78 @@
   var COMPANY_ITEMS = [
     { title: 'Один', hint: 'Только мой вкус', value: 'solo', icon: 'user' },
     { title: 'Вдвоём', hint: 'На двоих', value: 'couple', icon: 'couple' },
-    { title: 'С детьми', hint: 'Рейтинг до 12+', value: 'kids', icon: 'kids' },
+    { title: 'С детьми', hint: 'С учётом возраста ребёнка', value: 'kids', icon: 'kids' },
     { title: 'Компанией', hint: 'Чтобы зашло всем', value: 'group', icon: 'group' }
   ];
 
-  var STEPS = [
-    { key: 'time', q: 'Сколько есть времени?', items: TIME_ITEMS },
-    { key: 'mood', q: 'Какое настроение?', items: MOOD_ITEMS },
-    { key: 'company', q: 'С кем смотрите?', items: COMPANY_ITEMS }
+  var AGE_ITEMS = [
+    { title: 'До 6 лет', hint: 'Только 0+', value: '0', icon: 'kids' },
+    { title: '6–11 лет', hint: 'До 6+ включительно', value: '6', icon: 'kids' },
+    { title: '12–15 лет', hint: 'До 12+ включительно', value: '12', icon: 'kids' },
+    { title: '16–17 лет', hint: 'До 16+ включительно', value: '16', icon: 'kids' }
   ];
+
+  function hasAnswer(items, v) {
+    for (var i = 0; i < items.length; i++) if (items[i].value === v) return true;
+    return false;
+  }
+
+  function wizardSteps(ans) {
+    var steps = [
+      { key: 'time', q: 'Сколько есть времени?', items: TIME_ITEMS },
+      { key: 'company', q: 'С кем смотрите?', items: COMPANY_ITEMS }
+    ];
+    var kids = ans && ans.company === 'kids';
+    if (kids) steps.push({ key: 'age', q: 'Сколько лет младшему ребёнку?', items: AGE_ITEMS });
+    steps.push({ key: 'mood', q: 'Какое настроение?', items: kids ? MOOD_ITEMS.filter(function (m) { return m.value !== 'nerves'; }) : MOOD_ITEMS });
+    return steps;
+  }
+
+  // Не угадываем возраст и не разрешаем несовместимые ответы из старого пресета/API.
+  function normalizeAnswers(raw) {
+    var a = {}, src = raw || {};
+    if (hasAnswer(TIME_ITEMS, src.time)) a.time = src.time;
+    if (hasAnswer(COMPANY_ITEMS, src.company)) a.company = src.company;
+    if (a.company === 'kids' && hasAnswer(AGE_ITEMS, src.age)) a.age = src.age;
+    if (hasAnswer(MOOD_ITEMS, src.mood) && !(a.company === 'kids' && src.mood === 'nerves')) a.mood = src.mood;
+    return a;
+  }
+
+  function firstMissingAnswer(a) {
+    var steps = wizardSteps(a);
+    for (var i = 0; i < steps.length; i++) if (!hasAnswer(steps[i].items, a[steps[i].key])) return i;
+    return -1;
+  }
+
+  function chooseAnswer(a, key, value) {
+    var steps = wizardSteps(a), def = null;
+    for (var i = 0; i < steps.length; i++) if (steps[i].key === key) def = steps[i];
+    if (!def || !hasAnswer(def.items, value)) return normalizeAnswers(a);
+    var next = extend(a, {});
+    if (key === 'company' && next.company !== value) delete next.age;
+    next[key] = value;
+    return normalizeAnswers(next);
+  }
+
+  // Только подсказка фокуса, не автоматический выбор. Не трогаем legacy_owner/вкус.
+  function familyAgeKey() { return NS + 'family_age_hint_' + encodeURIComponent(String(profileId())); }
+  function familyAgeHint() {
+    try { var a = Lampa.Storage.get(familyAgeKey(), null); return hasAnswer(AGE_ITEMS, a) ? a : null; }
+    catch (e) { return null; }
+  }
+  function rememberFamilyAge(a) {
+    if (!hasAnswer(AGE_ITEMS, a)) return;
+    try { Lampa.Storage.set(familyAgeKey(), a); } catch (e) {}
+  }
+
+  function wizardDescribe(ans, n) {
+    var out = [], steps = wizardSteps(ans);
+    for (var i = 0; i < steps.length && (n === undefined || i < n); i++) {
+      var d = steps[i];
+      if (hasAnswer(d.items, ans[d.key])) out.push(titleOf(d.items, ans[d.key]));
+    }
+    return out;
+  }
 
   function titleOf(items, v) {
     for (var i = 0; i < items.length; i++) if (items[i].value === v) return items[i].title;
@@ -3793,6 +3868,7 @@
     if (ans.time) out.push(titleOf(TIME_ITEMS, ans.time));
     if (ans.mood) out.push(titleOf(MOOD_ITEMS, ans.mood));
     if (ans.company) out.push(titleOf(COMPANY_ITEMS, ans.company));
+    if (ans.company === 'kids' && hasAnswer(AGE_ITEMS, ans.age)) out.push(titleOf(AGE_ITEMS, ans.age));
     return out;
   }
 
@@ -4326,19 +4402,21 @@
 
     function renderWizard(n) {
       view = 'wizard';
+      var steps = wizardSteps(ans);
+      n = Math.max(0, Math.min(n, steps.length - 1));
       step = n;
-      var def = STEPS[n];
+      var def = steps[n];
       var wrap = $('<div class="pkr-wizard"></div>');
 
       var dots = '';
-      for (var i = 0; i < STEPS.length; i++) dots += '<span class="' + (i <= n ? 'on' : '') + '"></span>';
+      for (var i = 0; i < steps.length; i++) dots += '<span class="' + (i <= n ? 'on' : '') + '"></span>';
 
-      wrap.append('<div class="pkr-step">Что посмотреть · шаг ' + (n + 1) + ' из ' + STEPS.length +
+      wrap.append('<div class="pkr-step">Что посмотреть · шаг ' + (n + 1) + ' из ' + (n < 2 && !ans.company ? '3–4' : steps.length) +
         (n === 0 ? '<span class="pkr-ver">v' + VERSION + '</span>' : '') + '</div>');
       wrap.append('<div class="pkr-dots">' + dots + '</div>');
       wrap.append('<div class="pkr-q">' + esc(def.q) + '</div>');
 
-      var chosen = describeList(ans).slice(0, n);
+      var chosen = wizardDescribe(ans, n);
       var sub = $('<div class="pkr-sub"></div>');
       if (chosen.length) {
         var chips = $('<div class="pkr-chips"></div>');
@@ -4351,9 +4429,10 @@
 
       if (n === 0) {
         var prev = store('last_answers', null);
-        if (prev && prev.time && prev.mood && prev.company) {
+        prev = normalizeAnswers(prev);
+        if (prev.time && prev.company && (prev.mood || prev.company === 'kids')) {
           var lastBtn = $('<div class="pkr-last selector">' + svg('refresh') +
-            '<span><b>Как в прошлый раз</b><i>' + esc(describeList(prev).join(' · ')) + '</i></span></div>');
+            '<span><b>Как в прошлый раз</b><i>' + esc(wizardDescribe(prev).join(' · ')) + '</i></span></div>');
           lastBtn.on('hover:enter', safeUi(function () { ans = extend(prev, {}); startRun(); }, 'last'));
           bindFocus(lastBtn);
           wrap.append(lastBtn);
@@ -4367,9 +4446,12 @@
             '<div class="pkr-tile__title">' + esc(item.title) + '</div>' +
             (item.hint ? '<div class="pkr-tile__hint">' + esc(item.hint) + '</div>' : '') + '</div>');
           if (ans[def.key] === item.value) { tile.addClass('is-chosen'); focusEl = tile; }
+          else if (def.key === 'age' && ans.age === undefined && familyAgeHint() === item.value) focusEl = tile;
           tile.on('hover:enter', safeUi(function () {
-            ans[def.key] = item.value;
-            if (n < STEPS.length - 1) renderWizard(n + 1);
+            if (view !== 'wizard' || step !== n || !tile.closest(body).length) return;
+            ans = chooseAnswer(ans, def.key, item.value);
+            if (def.key === 'age') rememberFamilyAge(ans.age);
+            if (n < wizardSteps(ans).length - 1) renderWizard(n + 1);
             else startRun();
           }, 'tile'));
           bindFocus(tile);
@@ -4502,7 +4584,7 @@
       view = 'loading';
       var wrap = $('<div class="pkr-loading"></div>');
       var chips = $('<div class="pkr-chips"></div>');
-      var d = describeList(ans);
+      var d = wizardDescribe(ans);
       for (var i = 0; i < d.length; i++) chips.append('<span class="pkr-chip">' + esc(d[i]) + '</span>');
       wrap.append(chips);
       wrap.append('<div class="pkr-load__title">Подбираю для вас</div>');
@@ -4521,6 +4603,10 @@
     }
 
     function startRun() {
+      ans = normalizeAnswers(ans);
+      var missing = firstMissingAnswer(ans);
+      if (missing !== -1) return renderWizard(missing);
+      if (FAMILY_STAGE_A && ans.company === 'kids') return renderFamilyPending();
       renderLoading();
       run(ans, {
         stage: function (t) { if (stageEl) stageEl.text(t + '…'); },
@@ -4535,11 +4621,29 @@
       });
     }
 
+    // Промежуточная DEV-сборка: показываем ответы, но не запускаем старый детский алгоритм.
+    function renderFamilyPending() {
+      view = 'family_pending';
+      state = null; current = null;
+      var wrap = $('<div class="pkr-empty">' + svg('kids') +
+        '<div class="pkr-empty__title">Семейный режим — этап A</div>' +
+        '<div class="pkr-empty__text">' + esc(wizardDescribe(ans).join(' · ')) + '</div>' +
+        '<div class="pkr-empty__text">Ответы приняты. Подбор временно отключён до проверки нового возрастного фильтра и семейной модели.</div></div>');
+      var actions = $('<div class="pkr-actions"></div>');
+      actions.append(button('back', 'Назад к настроению', 'pkr-btn--primary', function () { renderWizard(wizardSteps(ans).length - 1); }));
+      actions.append(button('sliders', 'Изменить ответы', '', function () { renderWizard(0); }));
+      wrap.append(actions);
+      setBody(wrap);
+      refresh(actions.find('.selector').eq(0));
+    }
+
     // Подбор не удался: нет связи с TMDB или что-то зависло
     function renderError(kind) {
       view = 'error';
       var net = kind === 'net';
-      var text = net
+      var text = kind === 'profile_changed'
+        ? 'Профиль Lampa изменился. Начните новый подбор.'
+        : net
         ? 'Подборщик берёт фильмы из TMDB, а он сейчас не отвечает. Проверьте интернет и прокси TMDB в настройках Lampa.'
         : kind === 'error'
           ? 'Что-то пошло не так при подборе. Попробуйте ещё раз — если повторится, подробности уже в журнале подборов.'
@@ -4725,7 +4829,7 @@
 
       var content = $('<div class="pkr-content"></div>');
       var chips = $('<div class="pkr-chips"></div>');
-      var d = describeList(state.ans);
+      var d = wizardDescribe(state.ans);
       for (var i = 0; i < d.length; i++) chips.append('<span class="pkr-chip">' + esc(d[i]) + '</span>');
       content.append(chips);
 
@@ -5017,7 +5121,7 @@
       if (this.activity && this.activity.loader) this.activity.loader(false);
 
       var preset = object && object.answers;
-      if (preset && preset.time && preset.mood && preset.company) { ans = extend(preset, {}); startRun(); }
+      if (preset && typeof preset === 'object') { ans = normalizeAnswers(preset); startRun(); }
       else if (needsTaste()) renderTaste();
       else renderWizard(0);
 
@@ -5058,14 +5162,15 @@
       if (view === 'journal') return leaveJournal();
       if (view === 'taste' || view === 'error') return renderWizard(0);
       if (view === 'wizard' && step > 0) return renderWizard(step - 1);
-      if (view === 'loading') { cancelRun(); return renderWizard(STEPS.length - 1); }
+      if (view === 'family_pending') return renderWizard(wizardSteps(ans).length - 1);
+      if (view === 'loading') { cancelRun(); return renderWizard(wizardSteps(ans).length - 1); }
       Lampa.Activity.backward();
     };
 
     this.pause = function () {};
     this.stop = function () {
       active = false;
-      if (view === 'loading') { cancelRun(); renderWizard(STEPS.length - 1); }
+      if (view === 'loading') { cancelRun(); renderWizard(wizardSteps(ans).length - 1); }
       if (view === 'taste') { ++tasteSerial; restartTaste = true; }
     };
     this.render = function () { return html; };
