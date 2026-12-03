@@ -11,7 +11,7 @@
   window.lampa_picker_loaded = true;
 
   var VERSION = '0.14.0-dev';
-  // Контрольные точки A/B/C: семейный конвейер заблокирован до безопасного допуска и изоляции данных.
+  // Контрольные точки A/B/C/D: семейный конвейер заблокирован до безопасного допуска и изоляции данных.
   var FAMILY_STAGE_A = true;
   // Тестовая сборка (picker-dev.js): видна в меню, чтобы не перепутать с рабочей
   var DEV = /-dev$/.test(VERSION);
@@ -1818,6 +1818,11 @@
       var type = typeOf(card), k = keyOf(type, card.id), cur = map[k];
       if (!cur) cur = map[k] = { k: k, id: card.id, type: type, card: card, s: 0, date: t, flags: {} };
       cur.flags[from] = true;
+      // Источник «Позже» подтверждаем по самой записи списка, а не по карточке
+      // другого источника, слитой под тем же числовым ID.
+      if (INTENT_TYPES.indexOf(from) >= 0 && familyMediaKey(card) === k) {
+        (cur.familyIntent = cur.familyIntent || {})[from] = card;
+      }
       if (s !== 0 && Math.abs(s) > Math.abs(cur.s)) { cur.s = s; cur.card = card; cur.date = date; }
     }
     each(SIGNALS, function (sig, ft) {
@@ -2165,7 +2170,175 @@
     return arr.slice(0, n).map(function (x) { return x[0]; });
   }
 
-  function gatherPool(profile, events, ans, cb) {
+  // D: семейный поиск — собственный набор запросов. Это очередь кандидатов,
+  // а не возрастное разрешение и не квоты итоговой выдачи (этап E).
+  var FAMILY_POOL_REQUEST_MAX = 18, FAMILY_POOL_SEEDS = 4;
+  var FAMILY_POOL_LANES = ['intent', 'animation', 'live', 'adventure', 'series', 'classic', 'mood', 'personal'];
+  function familyPoolPlan(profile, ans) {
+    if (!ans || ans.company !== 'kids' || firstMissingAnswer(ans) !== -1) return [];
+    var types = wantedTypes(ans), plan = [], seen = {}, short = ans.time === '40';
+    function add(type, lane, genres, extra, omitAnim, src, path, seed) {
+      if (types.indexOf(type) < 0 || plan.length >= FAMILY_POOL_REQUEST_MAX) return;
+      var p = { page: 1 }, rel = path || 'discover/' + type;
+      if (!path) {
+        p.sort_by = 'popularity.desc';
+        p['vote_count.gte'] = type === 'movie' ? 50 : 25;
+        p['vote_average.gte'] = 6;
+        p.include_adult = false;
+        var exclude = type === 'movie' ? [27, 10752] : [10768].concat(TV_EXCLUDED);
+        if (omitAnim) exclude.push(16);
+        p.without_genres = exclude.join(',');
+        if (genres && genres.length) p.with_genres = genres.join(',');
+        if (type === 'movie' && ans.time !== 'any') p['with_runtime.lte'] = short ? 40 : Number(ans.time) + 10;
+        if (type === 'tv' && short) p['with_runtime.lte'] = 35;
+        if (type === 'tv' && ans.time === 'series') p['with_runtime.lte'] = 60;
+        p = extend(p, extra || {});
+      }
+      var key = rel + ':' + JSON.stringify(p);
+      if (seen[key]) return;
+      seen[key] = true;
+      plan.push({ type: type, lane: lane, path: rel, params: p, src: src || 'disc', seed: seed || null });
+    }
+    var younger = ans.age === '0' || ans.age === '6';
+    // Явно независимые ветви анимации и игрового семейного кино.
+    add('movie', 'animation', [16]);
+    add('movie', 'live', [10751], null, true);
+    add('movie', 'adventure', younger ? [12, 10751] : [12], null, true);
+    add('movie', 'adventure', younger ? [14, 10751] : [14], null, true);
+    add('tv', 'series', [10762]);
+    add('tv', 'series', [10751], null, true);
+    add('tv', 'animation', [16]);
+    add('tv', 'adventure', younger ? [10759, 10751] : [10759], null, true);
+    // Явный пул классики: фиксированная верхняя граница, без yearFloor профиля.
+    add('movie', 'classic', [16], { 'primary_release_date.lte': '2000-12-31', sort_by: 'vote_average.desc' });
+    add('movie', 'classic', [10751], { 'primary_release_date.lte': '2000-12-31', sort_by: 'vote_average.desc' }, true);
+    add('tv', 'classic', [10751], { 'first_air_date.lte': '2000-12-31', sort_by: 'vote_average.desc' });
+    // Семейные базовые пулы не сужаем взрослыми moodExclude (think исключал семейное).
+    // Отдельная тематическая ветвь; комедийный запрос всегда содержит 35.
+    var mg = ans.mood === 'laugh' || ans.mood === 'relax' ? 35 : ans.mood === 'think' ? 18 : null;
+    if (mg) { add('movie', 'mood', [10751, mg]); add('tv', 'mood', [10751, mg]); }
+    // Персональные источники — только подтверждённые семейные опорные фильмы.
+    var f = profile.f || {}, kws = topPositive(f.keyword, TASTE_KW, 0.3).filter(function (v) { return /^[1-9][0-9]*$/.test(v); });
+    var ppl = uniq(topPositive(f.director, TASTE_DIR, 0.3).concat(topPositive(f.cast, TASTE_CAST, 0.3))).filter(function (v) { return /^[1-9][0-9]*$/.test(v); });
+    var reserve = (kws.length >= 2 ? types.length : 0) + (ppl.length && types.indexOf('movie') >= 0 ? 1 : 0);
+    var seedLimit = Math.min(FAMILY_POOL_SEEDS, Math.max(0, FAMILY_POOL_REQUEST_MAX - plan.length - reserve));
+    var n = 0;
+    (profile.seeds || []).forEach(function (sd) {
+      if (n >= seedLimit || !sd || !sd.flags || !sd.flags.family_viewed || !sd.c ||
+          familyMediaKey(sd.card) !== sd.k || sd.k !== keyOf(sd.type, sd.id) || types.indexOf(sd.type) < 0) return;
+      var before = plan.length;
+      add(sd.type, 'personal', null, null, false, 'rec', sd.type + '/' + sd.id + '/recommendations', sd.c.title);
+      if (plan.length > before) n++;
+    });
+    // Запросы по ключевым словам/авторам ограничиваем семейным жанром; общие rec проходят тот же фильтр допуска.
+    if (kws.length >= 2) types.forEach(function (type) { add(type, 'personal', [10751], { with_keywords: kws.join('|') }, false, 'kw'); });
+    if (ppl.length) add('movie', 'personal', [10751], { with_people: ppl.join('|') }, false, 'ppl');
+    return plan;
+  }
+
+  function familyPoolId(value) {
+    if (typeof value === 'string' && /^[1-9][0-9]*$/.test(value)) value = Number(value);
+    return typeof value === 'number' && isFinite(value) && value > 0 && value <= 9007199254740991 && Math.floor(value) === value ? value : null;
+  }
+  function gatherFamilyPool(profile, events, ans, cb, alive) {
+    if (!ans || ans.company !== 'kids' || firstMissingAnswer(ans) !== -1) {
+      if (!alive || alive()) cb({ __src: {} });
+      return;
+    }
+    var pool = {}, counts = {}, types = wantedTypes(ans), plan = familyPoolPlan(profile, ans);
+    var responses = [], left = plan.length, done = false;
+    function live() { return !alive || alive(); }
+    function add(r, type, lane, src, seed, intent) {
+      if (!r || (r.source && r.source !== 'tmdb') || types.indexOf(type) < 0 || (r.adult === true)) return;
+      if ([r.media_type, r.method, r.type].some(function (v) { return v !== undefined && v !== null && v !== '' && v !== type; })) return;
+      var id = familyPoolId(r.id);
+      if (id === null || (type === 'tv' && tvExcluded(cardGenreIds(r)))) return;
+      var k = keyOf(type, id), it = pool[k];
+      if (!it) it = pool[k] = { k: k, id: id, type: type, r: extend(r, { id: id, method: type, media_type: type }), seedHits: 0, seeds: [], wath: false, src: src, srcs: {}, familyLanes: {} };
+      if (!it.familyLanes[lane]) { it.familyLanes[lane] = true; counts['family_' + lane] = (counts['family_' + lane] || 0) + 1; }
+      it.srcs[src] = true;
+      if (srcRank(src) < srcRank(it.src)) it.src = src;
+      if (seed && it.seeds.indexOf(seed) === -1) { it.seedHits++; it.seeds.push(seed); }
+      if (intent) { it.wath = true; it.list = intent; }
+    }
+    function finish() {
+      if (done || !live()) return;
+      done = true;
+      // Результат не зависит от порядка прихода сетевых ответов.
+      plan.forEach(function (q, i) {
+        var rows = responses[i];
+        if (!isArray(rows)) return;
+        rows.slice(0, 20).forEach(function (r) { add(r, q.type, q.lane, q.src, q.seed); });
+      });
+      events.forEach(function (ev) {
+        if (!ev || !ev.flags || !ev.familyIntent || ev.k !== keyOf(ev.type, ev.id)) return;
+        var intent = INTENT_TYPES.filter(function (k) { return ev.flags[k] && familyMediaKey(ev.familyIntent[k]) === ev.k; })[0];
+        if (intent) add(ev.familyIntent[intent], ev.type, 'intent', 'wath', null, intent);
+      });
+      pool.__src = counts; cb(pool);
+    }
+    if (!live()) return;
+    if (!plan.length) return finish();
+    plan.forEach(function (q, i) {
+      if (!live()) return;
+      var replied = false;
+      function receive(json) {
+        if (replied || done || !live()) return;
+        replied = true; responses[i] = json && json.results;
+        if (--left === 0) finish();
+      }
+      try { tmdb(q.path, q.params, LIST_TTL, receive); }
+      catch (e) { log('family pool query', e); receive(null); }
+    });
+  }
+
+  // Баланс очереди деталей (не финального скоринга): чередуем форматы и ветви,
+  // внутри каждой сохраняем предварительный порядок; без создания фиктивных кандидатов.
+  function familyPoolFormat(it) {
+    var g = it && it.c && it.c.genres;
+    if (!isArray(g) || !g.length) return 'unknown';
+    return isAnimated(it.c) ? 'animation' : 'live';
+  }
+  function familyDetailOrder(list) {
+    var formats = ['animation', 'live', 'unknown'], queues = {}, used = {}, out = [];
+    formats.forEach(function (f) { queues[f] = {}; FAMILY_POOL_LANES.forEach(function (l) { queues[f][l] = []; }); });
+    list.forEach(function (it) {
+      var q = queues[familyPoolFormat(it)], lanes = it.familyLanes || {}, matched = false;
+      FAMILY_POOL_LANES.forEach(function (l) { if (lanes[l]) { q[l].push(it); matched = true; } });
+      if (!matched) q.personal.push(it);
+    });
+    var cursors = { animation: 0, live: 0, unknown: 0 };
+    function take(f) {
+      for (var n = 0; n < FAMILY_POOL_LANES.length; n++) {
+        var i = (cursors[f] + n) % FAMILY_POOL_LANES.length, q = queues[f][FAMILY_POOL_LANES[i]];
+        while (q.length && used[q[0].k]) q.shift();
+        if (!q.length) continue;
+        var it = q.shift(); used[it.k] = true; cursors[f] = (i + 1) % FAMILY_POOL_LANES.length; out.push(it); return true;
+      }
+      return false;
+    }
+    var more = true;
+    while (more) {
+      more = false;
+      // Неизвестный формат — отдельная очередь, после двух известных форматов.
+      for (var i = 0; i < formats.length; i++) if (take(formats[i])) more = true;
+    }
+    return out;
+  }
+  function familyNeedDetails(passed, remaining, offset, ans, want) {
+    if (!remaining.length) return false;
+    if (offset < 60) return true;
+    // UNKNOWN не считается готовой выдачей: часть не подтвердится через КП.
+    var allowed = passed.filter(function (it) { return familyAgeDecision(it.c, ans.age).status === 'ALLOW'; });
+    if (allowed.length < want) return true;
+    return ['animation', 'live'].some(function (f) {
+      return allowed.filter(function (it) { return familyPoolFormat(it) === f; }).length < 3 &&
+        remaining.some(function (it) { return familyPoolFormat(it) === f; });
+    });
+  }
+
+  function gatherPool(profile, events, ans, cb, alive) {
+    if (ans.company === 'kids') return gatherFamilyPool(profile, events, ans, cb, alive);
     var pool = {};
     var pending = 1; // защитная единица: снимается после постановки всех запросов
     var closed = false;
@@ -2364,7 +2537,7 @@
     if (!it.wath) {
       var date = r.release_date || r.first_air_date || '';
       if (date && date > new Date().toISOString().slice(0, 10)) return 'future';
-      var minVotes = it.type === 'tv' ? 100 : (ans.time === '40' ? 150 : 200);
+      var minVotes = ans.company === 'kids' ? (it.type === 'tv' ? 25 : 50) : (it.type === 'tv' ? 100 : (ans.time === '40' ? 150 : 200));
       if ((r.vote_count || 0) < minVotes) return 'votes';
     }
     return '';
@@ -2406,7 +2579,7 @@
 
     // Короткометражки на 3–14 минут — не просмотр на вечер (сериалы не трогаем: у них длительность серии)
     if (c.type === 'movie' && c.runtime && c.runtime < SHORT_MIN) return 'too_short';
-    if (c.type === 'movie' && c.runtime && c.runtime <= 45 && (c.vc || 0) < 150) return 'votes';
+    if (c.type === 'movie' && c.runtime && c.runtime <= 45 && (c.vc || 0) < (ans.company === 'kids' ? 50 : 150)) return 'votes';
 
     if (ans.company !== 'kids' && kidsTargeted(c, profile)) return 'kids_content';
 
@@ -2840,7 +3013,7 @@
       var moodGate = w.m > 0 ? 0.15 + 0.85 * pt.m : 1;
       // Нелюбимый жанр (заметный минус в профиле) — отдельный множитель; «Позже» — явный выбор, не трогаем
       pt.d = !x.wath && ans.company !== 'kids' ? dislikeMult(x.c.genres, profile) : 1;
-      pt.y = x.wath ? 1 : yearFactor(x.c, profile, ans); // «Позже» — явный выбор, годы не штрафуем
+      pt.y = x.wath || ans.company === 'kids' ? 1 : yearFactor(x.c, profile, ans); // «Позже» — явный выбор, годы не штрафуем
       x.score = base * moodGate * (0.3 + 0.7 * pt.f) * pt.y * pt.d;
       x.reason = reasonOf(x, pt, w, profile, ans);
     }
@@ -3277,6 +3450,7 @@
         });
         scoreAll(list, profile, ans);
         list.sort(function (a, b) { return b.score - a.score; });
+        if (ctx) list = familyDetailOrder(list);
 
         // Строгие режимы отсеивают ~70% кандидатов — там нужен больший запас загрузок
         var strict = ans.time === '40' || ans.company === 'kids';
@@ -3296,9 +3470,9 @@
               if (r) stats[r] = (stats[r] || 0) + 1;
               else passed.push(batch[b]);
             }
-            var more = passed.length < WANT && offset < list.length && offset < MAX_DETAILED;
+            var more = offset < list.length && offset < MAX_DETAILED && (ctx ? familyNeedDetails(passed, list.slice(offset, MAX_DETAILED), offset, ans, WANT) : passed.length < WANT);
             // Сеть медленная, а кандидатов уже достаточно — подбираем из того, что есть
-            if (more && now() - started > DETAILS_SOFT && passed.length >= DETAILS_MIN_OK) { more = false; detailsCut = true; }
+            if (more && now() - started > DETAILS_SOFT && (ctx ? passed.filter(function (it) { return familyAgeDecision(it.c, ans.age).status === 'ALLOW'; }).length : passed.length) >= DETAILS_MIN_OK) { more = false; detailsCut = true; }
             if (more) nextBatch();
             else afterDetails();
           }, 'details'), ans.company === 'kids', alive);
@@ -3387,7 +3561,7 @@
         }, 'finishPick');
 
         nextBatch();
-      }, 'pool'));
+      }, 'pool'), alive);
     }, 'profile'));
     }, 'moods'));
     }, 'journal'));
@@ -3427,6 +3601,7 @@
       score: round3(it.score),
       q: round3(p.q), a: round3(p.a), an: round3(p.an), m: round3(p.m), n: round3(p.n), s: round3(p.s), f: round3(p.f), y: round3(p.y),
       src: it.src || null,
+      familyPools: it.familyLanes ? Object.keys(it.familyLanes) : undefined,
       coll: c.coll || null,
       anim: isAnimated(c),
       cert: it.familyAdmission ? it.familyAdmission.evidence.map(function (e) { return e.source + ':' + e.label; }).join(' ') : (c.cert || typeof c.kpAge === 'number') ? [c.cert && c.cert.ru ? 'RU:' + c.cert.ru : '', c.cert && c.cert.us ? 'US:' + c.cert.us : '',
@@ -5349,7 +5524,7 @@
       view = 'family_pending';
       state = null; current = null;
       var wrap = $('<div class="pkr-empty">' + svg('kids') +
-        '<div class="pkr-empty__title">Семейный режим — этап C.2</div>' +
+        '<div class="pkr-empty__title">Семейный режим — этап D</div>' +
         '<div class="pkr-empty__text">' + esc(wizardDescribe(ans).join(' · ')) + '</div>' +
         '<div class="pkr-empty__text">Ответы приняты. Подбор временно отключён до проверки нового возрастного фильтра и семейной модели.</div></div>');
       var actions = $('<div class="pkr-actions"></div>');
