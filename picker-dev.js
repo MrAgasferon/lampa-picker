@@ -59,6 +59,68 @@
     try { Lampa.Storage.set(nsKey(key), val); } catch (e) {}
   }
 
+  // C.1: семейное состояние только внутри Picker. Явный контекст передаётся по цепочке,
+  // не хранится в глобальной переменной и никогда не подменяет ключи взрослого профиля.
+  var FAMILY_DATA_KEYS = { feedback: 1, genre_rej: 1, shown_day: 1, ignored: 1, last_answers: 1 };
+  function familyOwner() {
+    try {
+      var a = Lampa.Storage.get('account', '{}');
+      if (typeof a === 'string') a = JSON.parse(a);
+      if (!a || typeof a !== 'object' || isArray(a)) return null;
+      if (a.profile == null) return '0';
+      if (typeof a.profile !== 'object' || isArray(a.profile)) return null;
+      var id = a.profile.id;
+      if (id === undefined || id === null || id === 0 || id === '0') return '0';
+      if (typeof id !== 'string' && typeof id !== 'number') return null;
+      if (typeof id === 'number' && (!isFinite(id) || id < 0 || Math.floor(id) !== id)) return null;
+      if (!String(id).length || String(id).length > 128) return null;
+      return String(id);
+    } catch (e) { return null; }
+  }
+  function familyContext(ans) {
+    if (!ans || ans.company !== 'kids') return null;
+    var owner = familyOwner();
+    if (owner === null || !hasAnswer(AGE_ITEMS, ans.age)) throw new Error('family_context');
+    return { owner: owner, age: ans.age };
+  }
+  function familyContextLive(ctx) {
+    return !!ctx && typeof ctx.owner === 'string' && hasAnswer(AGE_ITEMS, ctx.age) && ctx.owner === familyOwner();
+  }
+  function familyDataKey(ctx, key) {
+    if (!familyContextLive(ctx) || !Object.prototype.hasOwnProperty.call(FAMILY_DATA_KEYS, key)) throw new Error('family_context');
+    return NS + 'family_v1_' + encodeURIComponent(ctx.owner) + '_' + ctx.age + '_' + key;
+  }
+  function familyRecord(v) { return !!v && typeof v === 'object' && !isArray(v); }
+  function familyDataValid(key, v) {
+    if (key === 'last_answers') return familyRecord(v) && v.company === 'kids' && firstMissingAnswer(normalizeAnswers(v)) === -1;
+    if (!familyRecord(v)) return false;
+    if (key === 'feedback') return ['opened', 'seen', 'rejected'].every(function (k) { return !Object.prototype.hasOwnProperty.call(v, k) || familyRecord(v[k]); });
+    if (key === 'shown_day') return typeof v.d === 'number' && familyRecord(v.k);
+    return true;
+  }
+  function contextStore(ctx, key, def) {
+    if (!ctx) return store(key, def);
+    var k = familyDataKey(ctx, key), raw = window.localStorage.getItem(k);
+    if (raw === null) return def;
+    var v = JSON.parse(raw);
+    if (!familyDataValid(key, v) || (key === 'last_answers' && v.age !== ctx.age)) throw new Error('family_data_invalid');
+    return v;
+  }
+  function contextSave(ctx, key, value) {
+    if (!ctx) return save(key, value);
+    var k = familyDataKey(ctx, key);
+    if (!familyDataValid(key, value) || (key === 'last_answers' && value.age !== ctx.age)) throw new Error('family_data_invalid');
+    // Нет запасной записи во взрослое хранилище; ошибка доступности/квоты видна вызывающему коду.
+    window.localStorage.setItem(k, JSON.stringify(value));
+  }
+  function resultContext(state) {
+    if (!state || !state.ans) throw new Error('result_context');
+    if (state.owner !== undefined && state.owner !== String(profileId())) throw new Error('profile_changed');
+    if (state.ans.company !== 'kids') return null;
+    if (!familyContextLive(state.familyCtx) || state.familyCtx.age !== state.ans.age) throw new Error('family_context');
+    return state.familyCtx;
+  }
+
   function isDebug() { return !!store('debug', false); }
 
   function log() {
@@ -1157,8 +1219,8 @@
   var REJECT_GENRE_STEP = 0.3;   // за каждый отказ сверх первого
   var REJECT_OLD_MIN = 2;        // порог по годам — со второго «слишком старое»
 
-  function feedback() {
-    var fb = store('feedback', {});
+  function feedback(ctx) {
+    var fb = ctx ? contextStore(ctx, 'feedback', {}) : store('feedback', {});
     fb.rejected = fb.rejected || {};
     fb.seen = fb.seen || {};
     fb.opened = fb.opened || {};
@@ -1175,12 +1237,13 @@
     for (var j = 0; j < keys.length - max; j++) delete map[keys[j]];
   }
 
-  function saveFeedback(fb) {
+  function saveFeedback(fb, ctx) {
     var t = now();
     trimMap(fb.rejected, 500, function (v) { return v && t - v.t < 90 * DAY; });
     trimMap(fb.opened, 300);
     trimMap(fb.seen, 1000);
-    save('feedback', fb);
+    if (ctx) contextSave(ctx, 'feedback', fb);
+    else save('feedback', fb);
   }
 
   function miniCard(c) {
@@ -1477,6 +1540,44 @@
     return events;
   }
 
+  // Общие списки Lampa нужны для исключений и «Позже», но не учат семейный вкус.
+  // Не вызываем collect(): он пишет даты во взрослые ключи.
+  function collectFamily(ctx) {
+    if (!familyContextLive(ctx)) throw new Error('family_context');
+    var map = {}, t = now();
+    function put(card, s, from, date) {
+      if (!card || !card.id) return;
+      var type = typeOf(card), k = keyOf(type, card.id), cur = map[k];
+      if (!cur) cur = map[k] = { k: k, id: card.id, type: type, card: card, s: 0, date: t, flags: {} };
+      cur.flags[from] = true;
+      if (s !== 0 && Math.abs(s) > Math.abs(cur.s)) { cur.s = s; cur.card = card; cur.date = date; }
+    }
+    each(SIGNALS, function (sig, ft) {
+      var list = favList(ft);
+      for (var i = 0; i < list.length; i++) put(list[i], 0, ft, t);
+    });
+    var fb = feedback(ctx);
+    function valid(rec, k) {
+      return rec && rec.card && rec.card.id && keyOf(typeOf(rec.card), rec.card.id) === k &&
+        typeof rec.t === 'number' && isFinite(rec.t) && rec.t > 0 && rec.t <= t;
+    }
+    each(fb.opened, function (rec, k) {
+      if (!valid(rec, k) || (fb.rejected[k] && fb.rejected[k].t >= rec.t)) return;
+      // Открытие = интерес, не просмотр и не опорный фильм.
+      put(rec.card, 0.25, 'family_opened', rec.t);
+    });
+    each(fb.rejected, function (rec, k) {
+      if (!valid(rec, k)) return;
+      var rs = Object.prototype.hasOwnProperty.call(REJECT_SIGNAL, rec.r) ? REJECT_SIGNAL[rec.r] : -0.2;
+      put(rec.card, rs, 'rejected', rec.t);
+    });
+    each(fb.seen, function (rec, k) { if (valid(rec, k)) put(rec.card, 0, 'seen', rec.t); });
+    var events = [];
+    each(map, function (e) { events.push(e); });
+    if (!familyContextLive(ctx)) throw new Error('family_context');
+    return events;
+  }
+
   // =========================================================================
   // Профиль вкуса
   // =========================================================================
@@ -1524,7 +1625,7 @@
     }
   }
 
-  function buildProfile(events) {
+  function buildProfile(events, ctx) {
     var acc = {}, cnt = {}, names = {};
     each(AFFINITY_COEF, function (v, t) { acc[t] = {}; cnt[t] = {}; });
 
@@ -1627,8 +1728,8 @@
     // «Не мой жанр» засчитывается одному жанру фильма — самому нетипичному для пользователя
     // (драме — только если других жанров нет: она стоит у половины фильмов). Привязка «фильм → жанр»
     // хранится отдельно и не исчезает вместе с 90-дневными отказами — выученное не забывается
-    var rej = feedback().rejected, gRej = {}, oldYears = [];
-    var gMap = store('genre_rej', {}), gDirty = false;
+    var rej = (ctx ? feedback(ctx) : feedback()).rejected, gRej = {}, oldYears = [];
+    var gMap = ctx ? contextStore(ctx, 'genre_rej', {}) : store('genre_rej', {}), gDirty = false;
     var baseG = profile.f.genre || {};
     each(rej, function (rec, k) {
       if (!rec || !rec.card || !rec.r) return;
@@ -1652,7 +1753,8 @@
     if (gDirty) {
       var gk = Object.keys(gMap);
       if (gk.length > 300) for (var gx = 0; gx < gk.length - 300; gx++) delete gMap[gk[gx]];
-      save('genre_rej', gMap);
+      if (ctx) contextSave(ctx, 'genre_rej', gMap);
+      else save('genre_rej', gMap);
     }
     each(gMap, function (g) { if (g !== null && g !== undefined) gRej[g] = (gRej[g] || 0) + 1; });
     profile.rejGenres = {};
@@ -1672,7 +1774,7 @@
 
     // Опорные — только то, что вы видели и оценили: «Нравится» и просмотренное (список «Просмотрено» или досмотрено).
     // Открытое из подборки, закладки и «Позже» влияют на вкус, но «Похож на …» по ним не строим — фильм вы ещё не видели
-    var seeds = events.filter(function (e) { return e.s > 0.25 && e.flags && (e.flags.like || e.flags.viewed); });
+    var seeds = events.filter(function (e) { return e.s > 0.25 && e.flags && (ctx ? e.flags.family_viewed : (e.flags.like || e.flags.viewed)); });
     seeds.sort(function (a, b) { return b.s * decay(b.date) - a.s * decay(a.date); });
     // Пачка отметок не занимает все опорные места
     var seedMax = 15, batchMax = Math.round(seedMax * SEED_BATCH_SHARE), nb = 0, picked = [];
@@ -1958,9 +2060,9 @@
   // Фильтры
   // =========================================================================
 
-  function excludedKeys(events) {
+  function excludedKeys(events, ctx) {
     var ex = {};
-    var fb = feedback();
+    var fb = ctx ? feedback(ctx) : feedback();
     var t = now();
 
     for (var i = 0; i < events.length; i++) {
@@ -1995,8 +2097,8 @@
     return '';
   }
 
-  function prefilter(pool, events, ans, stats) {
-    var ex = excludedKeys(events);
+  function prefilter(pool, events, ans, stats, ctx) {
+    var ex = excludedKeys(events, ctx);
     var out = [];
     stats = stats || {};
 
@@ -2503,13 +2605,13 @@
   // Показанное сегодня: ключ → сколько раз показан. Новый день — новый список
   var REPEAT_MULT = 0.85;   // за каждый показ сегодня без действий — ещё ×0,85…
   var REPEAT_MIN = 0.6;     // …но не ниже: сильный фильм может вернуться наверх, а завтра штраф снимается
-  function shownToday() {
-    var sd = store('shown_day', null);
+  function shownToday(ctx) {
+    var sd = ctx ? contextStore(ctx, 'shown_day', null) : store('shown_day', null);
     return sd && sd.d === todaySeed() && sd.k ? sd.k : {};
   }
   // Каждый подбор отмечает показанные карточки один раз (страница отмечается при первом показе, см. state.logged)
-  function markShownToday(items) {
-    var map = shownToday(), n = 0, firstToday = [];
+  function markShownToday(items, ctx) {
+    var map = shownToday(ctx), n = 0, firstToday = [];
     for (var i = 0; i < items.length; i++) {
       var k = items[i] && items[i].k;
       if (!k) continue;
@@ -2517,8 +2619,11 @@
       map[k] = (typeof map[k] === 'number' ? map[k] : 0) + 1;
       n++;
     }
-    if (n) save('shown_day', { d: todaySeed(), k: map });
-    if (firstToday.length) noteIgnoredDay(firstToday);
+    if (n) {
+      var sd = { d: todaySeed(), k: map };
+      if (ctx) contextSave(ctx, 'shown_day', sd); else save('shown_day', sd);
+    }
+    if (firstToday.length) noteIgnoredDay(firstToday, ctx);
   }
 
   // ---- Пропускаемое между днями: показан в 3+ разные дни и ни разу не открыт — значит, не интересно.
@@ -2528,8 +2633,8 @@
   var IGNORE_TTL = 14 * DAY;
   var IGNORE_MULT = { 3: 0.8, 4: 0.65 }, IGNORE_MIN = 0.5;
   var IGNORE_MAX_KEYS = 1500;
-  function ignoredMap() {
-    var m = store('ignored', {});
+  function ignoredMap(ctx) {
+    var m = ctx ? contextStore(ctx, 'ignored', {}) : store('ignored', {});
     return m && typeof m === 'object' && !isArray(m) ? m : {};
   }
   function ignoreMult(rec) {
@@ -2538,8 +2643,8 @@
     if (!(n >= 3)) return 1;
     return n >= 5 ? IGNORE_MIN : IGNORE_MULT[n];
   }
-  function noteIgnoredDay(keys) {
-    var m = ignoredMap(), t = now(), day = todaySeed();
+  function noteIgnoredDay(keys, ctx) {
+    var m = ignoredMap(ctx), t = now(), day = todaySeed();
     for (var i = 0; i < keys.length; i++) {
       var r = m[keys[i]];
       if (r && r.d === day) continue;
@@ -2547,13 +2652,13 @@
       m[keys[i]] = { n: (alive ? r.n : 0) + 1, d: day, t: t };
     }
     trimMap(m, IGNORE_MAX_KEYS, function (v) { return v && t - v.t < IGNORE_TTL; });
-    save('ignored', m);
+    if (ctx) contextSave(ctx, 'ignored', m); else save('ignored', m);
   }
-  function forgetIgnored(k) {
-    var m = ignoredMap();
+  function forgetIgnored(k, ctx) {
+    var m = ignoredMap(ctx);
     if (!m[k]) return;
     delete m[k];
-    save('ignored', m);
+    if (ctx) contextSave(ctx, 'ignored', m); else save('ignored', m);
   }
 
   // ---- «Знаток жанра»: в жанре много «Уже видел» — человек смотрит его и вне Lampa, и популярное
@@ -2615,8 +2720,8 @@
   // Разброс ×0,92…1,08 привязан к фильму и дню: в течение дня у фильма тот же множитель, где бы он ни стоял.
   // Показанное сегодня (без «Открыть», «Не то», «Уже видел» — те и так скрыты) — ×0,85 за каждый показ, не ниже ×0,6.
   // Пропускаемое между днями — ig, «знаток жанра» — kn (закладки и «Позже» — без них; kn — не для «С детьми»)
-  function jitter(items, ans) {
-    var day = todaySeed(), seenToday = shownToday(), ign = ignoredMap();
+  function jitter(items, ans, ctx) {
+    var day = todaySeed(), seenToday = shownToday(ctx), ign = ignoredMap(ctx);
     var know = ans && ans.company === 'kids' ? null : knowCounts();
     for (var i = 0; i < items.length; i++) {
       var it = items[i];
@@ -2689,7 +2794,7 @@
   // Франшизы: одна карточка на коллекцию — первая непросмотренная часть
   // =========================================================================
 
-  function franchiseFilter(list, events, ans, stats, profileRef, cb, budget, alive) {
+  function franchiseFilter(list, events, ans, stats, profileRef, cb, budget, alive, ctx) {
     var byColl = {};
     for (var i = 0; i < list.length; i++) {
       var c = list[i].c;
@@ -2698,7 +2803,7 @@
     var colls = Object.keys(byColl);
     if (!colls.length) return cb(list, []);
 
-    var ex = excludedKeys(events);
+    var ex = excludedKeys(events, ctx);
     var today = new Date().toISOString().slice(0, 10);
     var kids = ans.company === 'kids';
     var drop = {};
@@ -2823,8 +2928,9 @@
     var blocked = firstMissingAnswer(ans) !== -1 ? 'answers' : (FAMILY_STAGE_A && ans.company === 'kids' ? 'family_stage_a' : null);
     if (blocked) { if (h.error) h.error(blocked); return; }
     var token = ++runToken;
-    var owner = String(profileId());
-    var alive = function () { return token === runToken && owner === String(profileId()); };
+    var owner = String(profileId()), ctx = null;
+    try { ctx = familyContext(ans); } catch (eCtx) { if (h.error) h.error('profile_changed'); return; }
+    var alive = function () { return token === runToken && owner === String(profileId()) && (!ctx || familyContextLive(ctx)); };
     var started = now();
     var lastProgress = started, lastOks = Net.oks;
     var poke = function () { lastProgress = now(); };
@@ -2871,9 +2977,9 @@
 
     var events;
     try {
-      save('last_answers', ans);
+      if (ctx) contextSave(ctx, 'last_answers', ans); else save('last_answers', ans);
       stage('Изучаю вашу историю');
-      events = collect();
+      events = ctx ? collectFamily(ctx) : collect();
     } catch (eC) { noteError('run:collect', eC); fail('error'); return; }
 
     Durable.load('journal', []);
@@ -2881,14 +2987,14 @@
     Durable.load('journal', [], guard(function () {
     probeMoods(guard(function () {
     enrichEvents(events, guard(function () {
-      var profile = buildProfile(events);
+      var profile = buildProfile(events, ctx);
       mark('profile');
       stage('Ищу кандидатов');
 
       gatherPool(profile, events, ans, guard(function (pool) {
         mark('pool');
         var stats = {};
-        var list = prefilter(pool, events, ans, stats);
+        var list = prefilter(pool, events, ans, stats, ctx);
 
         // Предоценка по полям списка, затем детали партиями, пока не наберётся достаточно подходящих.
         // Карточка неожиданного вида (из «Позже» стороннего источника) выпадает, а не роняет подбор
@@ -2963,7 +3069,7 @@
             finalList = finalFamilyList(finalList, ans, profile, stats);
             var top = list.slice(0, offset);
             var wkey = scoreAll(finalList, profile, ans);
-            jitter(finalList, ans);
+            jitter(finalList, ans, ctx);
             var shadow = null;
             try { shadow = shadowPick(finalList, ans, wkey); } catch (eS) { log('shadow error', eS); }
             var kpReq = Math.max(0, kpQuota().n - kpBefore);
@@ -2977,7 +3083,7 @@
             if (finished) return;
 
             var st = {
-              ans: ans, rest: finalList, shown: [], page: [],
+              ans: ans, owner: owner, familyCtx: ctx, rest: finalList, shown: [], page: [],
               profile: profile, wkey: wkey, cold: !(profile.pos >= 5)
             };
             st.journal = Journal.begin(ans, {
@@ -3004,7 +3110,7 @@
               try { h.done(st); }
               catch (eD) { noteError('run:render', eD); if (h.error) { try { h.error('error'); } catch (x) {} } }
             }
-          }, 'final'), kpBudget, alive);
+          }, 'final'), kpBudget, alive, ctx);
         }, 'finishPick');
 
         nextBatch();
@@ -4928,7 +5034,7 @@
       view = 'family_pending';
       state = null; current = null;
       var wrap = $('<div class="pkr-empty">' + svg('kids') +
-        '<div class="pkr-empty__title">Семейный режим — этап B.2</div>' +
+        '<div class="pkr-empty__title">Семейный режим — этап C.1</div>' +
         '<div class="pkr-empty__text">' + esc(wizardDescribe(ans).join(' · ')) + '</div>' +
         '<div class="pkr-empty__text">Ответы приняты. Подбор временно отключён до проверки нового возрастного фильтра и семейной модели.</div></div>');
       var actions = $('<div class="pkr-actions"></div>');
@@ -5096,6 +5202,7 @@
     }
 
     function renderResults(focusIdx) {
+      resultContext(state);
       view = 'results';
       if (state.ans && state.ans.company === 'kids') state.page = finalFamilyList(state.page, state.ans, state.profile);
       if (!state.page.length) return renderEmpty();
@@ -5116,6 +5223,7 @@
 
       var footer = $('<div class="pkr-actions pkr-actions--footer"></div>');
       if (state.rest.length) footer.append(button('refresh', 'Ещё варианты', 'pkr-btn--ghost', function () {
+        resultContext(state);
         Journal.action(state.journal, 'more', null, { opened: !!state.pageOpened });
         state.pageOpened = false;
         state.page = nextPage(state, 5);
@@ -5170,7 +5278,7 @@
 
       if (!state.logged) {
         Journal.shown(state.journal, state.page, state.pageNo || 1);
-        markShownToday(state.page);
+        markShownToday(state.page, resultContext(state));
         state.logged = true;
       }
       loadRatings();
@@ -5180,14 +5288,17 @@
     }
 
     function openIt(it) {
+      var ctx = resultContext(state);
+      if (state.page.indexOf(it) < 0) return;
       if (state && state.ans.company === 'kids' && familyFinalReason(it, state.ans, state.profile)) return;
       if (state) { Journal.action(state.journal, 'open', it); state.pageOpened = true; state.seenRow = []; }
-      openCard(it);
+      openCard(it, ctx);
     }
 
     // Рейтинги КП/IMDb подгружаются только для видимых карточек
     function loadRatings() {
-      var page = state.page.slice();
+      var ratingState = state;
+      var page = ratingState.page.slice();
       for (var i = 0; i < page.length; i++) {
         (function (it) {
           if (it.ratingsTried) return;
@@ -5198,6 +5309,8 @@
             cb(cr ? { kp: cr.kp, imdb: cr.imdb, src: 'cache' } : null);
           } : fetchRatings;
           getR(it, safe(function (r, why) {
+            if (state !== ratingState || (ratingState.owner !== undefined && ratingState.owner !== String(profileId()))) return;
+            if (ratingState.familyCtx && !familyContextLive(ratingState.familyCtx)) return;
             if (!r) {
               // «не найден» из кеша — следствие того же поиска: исходную причину подбора не затираем
               if (why && !it.kp && !it.imdbR && !(why === 'cached_miss' && it.kpMiss)) { it.kpMiss = why; Journal.rating(state.journal, it); }
@@ -5224,30 +5337,32 @@
     // «Не то» сначала спрашивает причину; «Назад» в меню — отмена
     function askReject() {
       if (!current) return;
-      var it = current;
+      var it = current, rejectState = state;
+      resultContext(rejectState);
       if (!Lampa.Select || !Lampa.Select.show) return dismiss('reject', '');
       var back = function () { Lampa.Controller.toggle('content'); };
       Lampa.Select.show({
         title: 'Почему не то?',
         items: REJECT_REASONS.map(function (x) { return { title: x.title, subtitle: x.subtitle, r: x.r }; }),
-        onSelect: safeUi(function (a) { back(); current = it; dismiss('reject', a.r || ''); }, 'reject'),
+        onSelect: safeUi(function (a) { if (state !== rejectState || view !== 'results') return; resultContext(rejectState); back(); current = it; dismiss('reject', a.r || ''); }, 'reject'),
         onBack: back
       });
     }
 
     function dismiss(kind, reason) {
       if (!current) return;
-      var it = current;
+      var it = current, dismissState = state, ctx = resultContext(state);
       var idx = state.page.indexOf(it);
-      var fb = feedback();
+      if (idx < 0) return;
+      var fb = feedback(ctx);
       if (kind === 'reject') {
         var rec = { t: now(), card: miniCard(it.c) };
         if (reason) { rec.r = reason; rec.m = ans.mood; rec.co = ans.company; }
         fb.rejected[it.k] = rec;
       }
       else fb.seen[it.k] = { t: now(), card: miniCard(it.c) };
-      saveFeedback(fb);
-      forgetIgnored(it.k);
+      saveFeedback(fb, ctx);
+      forgetIgnored(it.k, ctx);
       Journal.action(state.journal, kind === 'reject' ? 'reject' : 'seen', it, kind === 'reject' && reason ? { why: reason } : null);
       // Три «Уже видел» подряд — оставшееся популярное в тех же жанрах опускаем до конца подбора
       if (kind === 'seen') {
@@ -5263,10 +5378,12 @@
 
       if (cardEls[idx]) cardEls[idx].addClass('is-gone');
       setTimeout(safeUi(function () {
+        if (state !== dismissState || view !== 'results') return;
+        resultContext(dismissState);
         // В журнал и в «показано сегодня» — только настоящая замена из оставшихся кандидатов.
         // Кандидаты кончились — страница сжимается, и на место встаёт уже показанная карточка
         var fresh = replaceInPage(state, it);
-        if (fresh) { Journal.shown(state.journal, [fresh], (state.pageNo || 1) + '-repl'); markShownToday([fresh]); }
+        if (fresh) { Journal.shown(state.journal, [fresh], (state.pageNo || 1) + '-repl'); markShownToday([fresh], ctx); }
         current = state.page[Math.min(idx, state.page.length - 1)];
         renderResults(idx);
       }, 'dismiss'), 220);
@@ -5499,11 +5616,11 @@
     return null;
   }
 
-  function openCard(it) {
-    var fb = feedback();
+  function openCard(it, ctx) {
+    var fb = feedback(ctx);
     fb.opened[it.k] = { t: now(), card: miniCard(it.c) };
-    saveFeedback(fb);
-    forgetIgnored(it.k);   // открыл — значит, интересен: штраф «пропускаемого» снимается
+    saveFeedback(fb, ctx);
+    forgetIgnored(it.k, ctx);   // открыл — значит, интересен: штраф «пропускаемого» снимается
 
     Lampa.Activity.push({
       url: '',
