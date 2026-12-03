@@ -61,7 +61,7 @@
 
   // C.1: семейное состояние только внутри Picker. Явный контекст передаётся по цепочке,
   // не хранится в глобальной переменной и никогда не подменяет ключи взрослого профиля.
-  var FAMILY_DATA_KEYS = { feedback: 1, genre_rej: 1, shown_day: 1, ignored: 1, last_answers: 1 };
+  var FAMILY_DATA_KEYS = { feedback: 1, genre_rej: 1, shown_day: 1, ignored: 1, last_answers: 1, viewed: 1 };
   function familyOwner() {
     try {
       var a = Lampa.Storage.get('account', '{}');
@@ -92,10 +92,12 @@
   }
   function familyRecord(v) { return !!v && typeof v === 'object' && !isArray(v); }
   function familyDataValid(key, v) {
-    if (key === 'last_answers') return familyRecord(v) && v.company === 'kids' && firstMissingAnswer(normalizeAnswers(v)) === -1;
+    if (key === 'last_answers') return familyRecord(v) && v.company === 'kids' && firstMissingAnswer(normalizeAnswers(v)) === -1 &&
+      (v.t === undefined || (typeof v.t === 'number' && isFinite(v.t) && v.t > 0 && v.t <= now()));
     if (!familyRecord(v)) return false;
     if (key === 'feedback') return ['opened', 'seen', 'rejected'].every(function (k) { return !Object.prototype.hasOwnProperty.call(v, k) || familyRecord(v[k]); });
     if (key === 'shown_day') return typeof v.d === 'number' && familyRecord(v.k);
+    if (key === 'viewed') return Object.keys(v).every(function (k) { return familyViewValid(v[k], k); });
     return true;
   }
   function contextStore(ctx, key, def) {
@@ -120,6 +122,261 @@
     if (!familyContextLive(state.familyCtx) || state.familyCtx.age !== state.ans.age) throw new Error('family_context');
     return state.familyCtx;
   }
+
+  // C.2: доказательства фактического просмотра. Только локально, без URL/таймлайна Lampa.
+  // Не угадываем тип или источник по названию, датам, хешу или идентификатору без namespace.
+  function familyMediaKey(card) {
+    if (!card || card.source !== 'tmdb') return null;
+    var id = card.id, types = [card.method, card.media_type, card.type], type = null;
+    if (typeof id === 'string' && /^[1-9][0-9]*$/.test(id)) id = Number(id);
+    if (typeof id !== 'number' || !isFinite(id) || id <= 0 || Math.floor(id) !== id || id > 9007199254740991) return null;
+    for (var i = 0; i < types.length; i++) {
+      var v = types[i];
+      if (v === undefined || v === null || v === '') continue;
+      if (v !== 'movie' && v !== 'tv') return null;
+      if (type && type !== v) return null;
+      type = v;
+    }
+    return type ? keyOf(type, id) : null;
+  }
+  function familyViewValid(rec, k) {
+    return familyRecord(rec) && rec.v === 1 && familyMediaKey(rec.card) === k &&
+      typeof rec.t === 'number' && isFinite(rec.t) && rec.t > 0 && rec.t <= now() &&
+      typeof rec.complete === 'boolean' && typeof rec.seconds === 'number' && isFinite(rec.seconds) && rec.seconds >= 60;
+  }
+  function familyPassiveKey(owner) { return NS + 'family_watch_v1_' + encodeURIComponent(owner); }
+  function familyPassiveRead(owner) {
+    if (owner === null || familyOwner() !== owner) throw new Error('family_context');
+    var raw = window.localStorage.getItem(familyPassiveKey(owner)), map = raw === null ? {} : JSON.parse(raw);
+    if (!familyRecord(map) || !Object.keys(map).every(function (k) {
+      var r = map[k];
+      return familyRecord(r) && r.v === 1 && /^[a-z]+:[1-9][0-9]*$/.test(k) &&
+        (k.indexOf('movie:') === 0 || k.indexOf('tv:') === 0) && hasAnswer(AGE_ITEMS, r.age) &&
+        typeof r.t === 'number' && isFinite(r.t) && r.t > 0 && r.t <= now() && typeof r.complete === 'boolean' &&
+        familyRecord(r.entries) && Object.keys(r.entries).length > 0 && Object.keys(r.entries).every(function (ft) {
+          return (ft === 'history' || ft === 'continued') && typeof r.entries[ft] === 'string' && /^[0-9]+:[0-9]+:[0-9]+$/.test(r.entries[ft]);
+        });
+    })) throw new Error('family_watch_invalid');
+    return map;
+  }
+  function familyPassiveSave(owner, map) {
+    if (familyOwner() !== owner || owner === null) throw new Error('family_context');
+    trimMap(map, 500);
+    window.localStorage.setItem(familyPassiveKey(owner), JSON.stringify(map));
+  }
+  function familyPassiveForAdult() {
+    try {
+      var owner = familyOwner(), map = familyPassiveRead(owner), out = {}, byAge = {};
+      each(map, function (r, k) {
+        try {
+          if (!Object.prototype.hasOwnProperty.call(byAge, r.age)) byAge[r.age] = contextStore({ owner: owner, age: r.age }, 'viewed', {});
+          var rec = byAge[r.age][k];
+          if (familyViewValid(rec, k) && rec.t >= r.t && (!r.complete || rec.complete)) out[k] = r;
+        } catch (e) {}
+      });
+      return out;
+    } catch (e) { return {}; }
+  }
+  function familyRevokePassive(k) {
+    try {
+      if (!k) return;
+      var owner = familyOwner(), map = familyPassiveRead(owner);
+      if (Object.prototype.hasOwnProperty.call(map, k)) { delete map[k]; familyPassiveSave(owner, map); }
+    } catch (e) { log('family watch revoke', e); }
+  }
+  // История до открытия карточки: при неясности ничего не вычитаем из взрослого вкуса.
+  // Даже карточка с таким же ID, но неизвестным источником/типом, блокирует изоляцию.
+  function familyNoPriorHistory(k, id) {
+    try {
+      var lists = ['history', 'continued', 'viewed', 'like', 'look', 'thrown'];
+      for (var i = 0; i < lists.length; i++) {
+        var a = Lampa.Favorite.get({ type: lists[i] });
+        if (!isArray(a)) return false;
+        for (var j = 0; j < a.length; j++) {
+          var c = a[j];
+          if (!c || c.id === undefined || c.id === null) return false;
+          if (String(c.id) === String(id) && (!familyMediaKey(c) || familyMediaKey(c) === k)) return false;
+        }
+      }
+      return true;
+    } catch (e) { return false; }
+  }
+  // Отпечаток именно наблюдаемой записи списка (не названия), только дополнительный
+  // консервативный барьер после точной идентичности. Сам объект Lampa не сохраняем.
+  function familyHistoryFingerprint(card) {
+    try {
+      var raw = JSON.stringify(card);
+      if (typeof raw !== 'string' || raw.length > 200000) return null;
+      var a = 5381, b = 2166136261;
+      for (var i = 0; i < raw.length; i++) {
+        var c = raw.charCodeAt(i);
+        a = ((a << 5) + a + c) >>> 0;
+        b = ((b << 7) - b + c) >>> 0;
+      }
+      return raw.length + ':' + a + ':' + b;
+    } catch (e) { return null; }
+  }
+  function familyObservedHistory(k) {
+    var out = {};
+    ['history', 'continued'].forEach(function (ft) {
+      try {
+        var list = Lampa.Favorite.get({ type: ft });
+        if (!isArray(list)) return;
+        var hits = list.filter(function (c) { return familyMediaKey(c) === k && keyOf(typeOf(c), c.id) === k; });
+        if (hits.length !== 1) return;
+        var fp = familyHistoryFingerprint(hits[0]);
+        if (fp) out[ft] = fp;
+      } catch (e) {}
+    });
+    return out;
+  }
+  function familyRecordView(ctx, card, seconds, complete, isolate) {
+    if (!familyContextLive(ctx)) throw new Error('family_context');
+    var k = familyMediaKey(card), rec = { v: 1, t: now(), card: card, seconds: seconds, complete: !!complete };
+    if (!k || !familyViewValid(rec, k)) throw new Error('family_watch_invalid');
+    var map = contextStore(ctx, 'viewed', {}), old = map[k];
+    if (old && old.complete) rec.complete = true;
+    if (old) rec.seconds = Math.max(old.seconds, rec.seconds);
+    map[k] = rec; trimMap(map, 500);
+    contextSave(ctx, 'viewed', map);
+    // Не скрываем прежнюю взрослую историю. Только наблюдение, начатое с чистой карточки.
+    if (isolate) {
+      var entries = familyObservedHistory(k);
+      if (Object.keys(entries).length) {
+        var passive = familyPassiveRead(ctx.owner);
+        passive[k] = { v: 1, t: rec.t, age: ctx.age, complete: !!complete, entries: entries };
+        familyPassiveSave(ctx.owner, passive);
+      }
+    }
+  }
+
+  // Наблюдатель встроенного HTML video; поддержка только при достаточном контракте событий.
+  // События create/ready несут одну и ту же data, destroy/external прекращают наблюдение.
+  // Метка в объекте Activity действует только в памяти текущего запуска. Ничего не пишем в card Lampa.
+  var familyPlayback = (function () {
+    var installed = false, attempted = false, pending = null, launch = null, session = null, seq = 0;
+    var MAX_PENDING = 15 * 60 * 1000;
+    function activeMatch(p) {
+      try {
+        if (!p || !familyContextLive(p.ctx)) return false;
+        var a = Lampa.Activity.active();
+        return !!a && a.component === 'full' && a.pickerFamilySession === p.token &&
+          familyMediaKey({ source: a.source, id: a.id, method: a.method }) === p.k;
+      } catch (e) { return false; }
+    }
+    function stop() {
+      if (session && session.video) {
+        try { session.video.removeEventListener('timeupdate', sample); session.video.removeEventListener('seeking', resetSample);
+          session.video.removeEventListener('pause', resetSample); session.video.removeEventListener('ended', sample); } catch (e) {}
+      }
+      session = null; launch = null; pending = null;
+    }
+    function resetSample() { if (session) session.prev = null; }
+    function arm(it, ctx, activity) {
+      stop();
+      if (!installed || !familyContextLive(ctx) || !it || !it.c) return;
+      var card = miniCard(it.c); card.source = 'tmdb';
+      var k = familyMediaKey(card);
+      if (!k || k !== it.k || it.id !== it.c.id || it.type !== it.c.type) return;
+      var token = String(now()) + ':' + (++seq) + ':' + String(Math.random());
+      pending = { ctx: { owner: ctx.owner, age: ctx.age }, k: k, card: card, token: token,
+        t: now(), isolate: familyNoPriorHistory(k, it.id) };
+      activity.pickerFamilySession = token;
+    }
+    function create(e) {
+      if (!installed) return;
+      var p = pending, data = e && e.data;
+      stop();
+      var k = familyMediaKey(data && data.card);
+      if (!p || now() < p.t || now() - p.t > MAX_PENDING || !activeMatch(p) || !k || k !== p.k || data.iptv || data.tv) {
+        // Повторный запуск извне не доказывает взрослый просмотр, но делает прежнюю изоляцию неоднозначной.
+        familyRevokePassive(k);
+        return;
+      }
+      launch = { p: p, data: data };
+    }
+    function ready(data) {
+      var a = launch;
+      launch = null;
+      if (!a || data !== a.data || !activeMatch(a.p) || familyMediaKey(data.card) !== a.p.k) return;
+      try {
+        var root = Lampa.Player.render(); root = root && (root[0] || root);
+        var list = root && root.querySelectorAll && root.querySelectorAll('video');
+        if (!list || list.length !== 1) return;
+        var video = list[0];
+        if (!video || !video.addEventListener || !video.removeEventListener) return;
+        session = { p: a.p, data: data, video: video, prev: null, seconds: 0, wall: 0, ranges: [], confirmed: false, complete: false };
+        video.addEventListener('timeupdate', sample); video.addEventListener('seeking', resetSample);
+        video.addEventListener('pause', resetSample); video.addEventListener('ended', sample);
+      } catch (e) { stop(); }
+    }
+    function addCoverage(x, from, to) {
+      var ranges = x.ranges, out = [], inserted = false;
+      for (var i = 0; i < ranges.length; i++) {
+        var r = ranges[i];
+        if (r[1] < from) out.push(r);
+        else if (to < r[0]) { if (!inserted) { out.push([from, to]); inserted = true; } out.push(r); }
+        else { from = Math.min(from, r[0]); to = Math.max(to, r[1]); }
+      }
+      if (!inserted) out.push([from, to]);
+      if (out.length > 128) return false;
+      x.ranges = out; return true;
+    }
+    function sample(e) {
+      var x = session;
+      if (!x || !e || e.target !== x.video) return;
+      try {
+        if (!activeMatch(x.p) || !Lampa.Player.opened() || familyMediaKey(x.data.card) !== x.p.k) return stop();
+        var v = x.video, d = v.duration, pos = v.currentTime, t = now();
+        // Смена медиа в том же DOM-элементе не относится автоматически к исходной карточке.
+        // URL не сохраняется и не попадает в журнал; сравнение только в памяти сеанса.
+        if (typeof v.currentSrc !== 'string' || !v.currentSrc) { x.prev = null; return; }
+        if (x.src && x.src !== v.currentSrc) return stop();
+        x.src = v.currentSrc;
+        if (v.paused || v.seeking || (typeof document !== 'undefined' && document.hidden) ||
+            typeof d !== 'number' || !isFinite(d) || d <= 0 || typeof pos !== 'number' || !isFinite(pos) || pos < 0 || pos > d + 1 ||
+            typeof v.playbackRate !== 'number' || !isFinite(v.playbackRate) || v.playbackRate <= 0 || v.playbackRate > 2) { x.prev = null; return; }
+        var prior = x.prev; x.prev = { t: t, pos: pos, d: d };
+        if (!prior || prior.d !== d) { if (prior && prior.d !== d) { x.seconds = 0; x.wall = 0; x.ranges = []; } return; }
+        var wall = (t - prior.t) / 1000, delta = pos - prior.pos;
+        // Не засчитываем скачки, перемотку, паузу, задний ход, длинный разрыв между событиями.
+        if (wall <= 0 || wall > 3 || delta <= 0 || delta > wall * v.playbackRate + 0.25) return;
+        var played = Math.min(delta, wall * v.playbackRate);
+        if (!addCoverage(x, prior.pos, prior.pos + played)) return stop();
+        x.seconds += played; x.wall += wall;
+        var covered = 0; for (var i = 0; i < x.ranges.length; i++) covered += x.ranges[i][1] - x.ranges[i][0];
+        var enough = x.seconds >= 60 && x.wall >= 60 && covered >= 60;
+        var complete = enough && pos / d >= 0.85 && covered >= d * 0.8;
+        if ((!x.confirmed && enough) || (!x.complete && complete)) {
+          familyRecordView(x.p.ctx, x.p.card, x.seconds, complete, x.p.isolate);
+          x.confirmed = true; x.complete = complete;
+        }
+      } catch (err) { stop(); log('family playback', err); }
+    }
+    function external(data) {
+      if (!installed) return;
+      familyRevokePassive(familyMediaKey(data && data.card)); stop();
+    }
+    function activity(e) {
+      if (!e || e.type !== 'start') return;
+      var p = session ? session.p : launch ? launch.p : pending;
+      if (p && !activeMatch(p)) stop();
+    }
+    function install() {
+      if (attempted) return;
+      attempted = true;
+      try {
+        if (!Lampa.Player || !Lampa.Player.listener || !Lampa.Player.listener.follow || !Lampa.Player.render || !Lampa.Player.opened || !Lampa.Activity.active || !Lampa.Listener || !Lampa.Listener.follow) return;
+        Lampa.Player.listener.follow('create', create);
+        Lampa.Player.listener.follow('ready', ready);
+        Lampa.Player.listener.follow('destroy', stop);
+        Lampa.Player.listener.follow('external', external);
+        Lampa.Listener.follow('activity', activity);
+        installed = true;
+      } catch (e) { stop(); }
+    }
+    return { install: install, arm: arm, stop: stop };
+  })();
 
   function isDebug() { return !!store('debug', false); }
 
@@ -1427,6 +1684,7 @@
     var map = {};
     var flags = {};
     var seen = store('seen', {});
+    var familyPassive = familyPassiveForAdult();
     var t = now();
     var dirty = false;
 
@@ -1453,10 +1711,20 @@
     }
 
     each(SIGNALS, function (sig, ft) {
-      var list = favList(ft);
+      var list = favList(ft), passiveList = ft === 'history' || ft === 'continued', counts = {};
+      if (passiveList && Object.keys(familyPassive).length) list.forEach(function (c) {
+        var k = familyMediaKey(c); if (k) counts[k] = (counts[k] || 0) + 1;
+      });
       for (var i = 0; i < list.length; i++) {
         var card = list[i];
         var s = sig;
+        var fkFamily = passiveList ? familyMediaKey(card) : null;
+        var proof = fkFamily && counts[fkFamily] === 1 && fkFamily === keyOf(typeOf(card), card.id) && familyPassive[fkFamily];
+        if (proof && proof.entries[ft] && proof.entries[ft] === familyHistoryFingerprint(card)) {
+          // Сохраняем флаги исключений, но не обучаем взрослый вкус пассивной семейной историей.
+          put(card, 0, ft);
+          continue;
+        }
         if (ft === 'history') {
           var p = progress(card);
           if (p) {
@@ -1572,6 +1840,11 @@
       put(rec.card, rs, 'rejected', rec.t);
     });
     each(fb.seen, function (rec, k) { if (valid(rec, k)) put(rec.card, 0, 'seen', rec.t); });
+    each(contextStore(ctx, 'viewed', {}), function (rec, k) {
+      if (!familyViewValid(rec, k)) return;
+      var denied = fb.rejected[k] && fb.rejected[k].t >= rec.t;
+      put(rec.card, rec.complete && !denied ? 0.8 : 0, rec.complete ? 'family_viewed' : 'family_started', rec.t);
+    });
     var events = [];
     each(map, function (e) { events.push(e); });
     if (!familyContextLive(ctx)) throw new Error('family_context');
@@ -2068,7 +2341,7 @@
     for (var i = 0; i < events.length; i++) {
       var f = events[i].flags || {};
       for (var j = 0; j < WATCHED_TYPES.length; j++) if (f[WATCHED_TYPES[j]]) ex[events[i].k] = 'watched';
-      if (f.started || f.viewed) ex[events[i].k] = 'watched';
+      if (f.started || f.viewed || (ctx && (f.family_started || f.family_viewed))) ex[events[i].k] = 'watched';
       else if (f.look) ex[events[i].k] = 'watching';      // «Смотрю» — в процессе
       // Уже открывали в Lampa: прогресс мог не распознаться, повторно не предлагаем
       else if (!ex[events[i].k] && (f.history || f.continued)) ex[events[i].k] = 'history';
@@ -2977,7 +3250,7 @@
 
     var events;
     try {
-      if (ctx) contextSave(ctx, 'last_answers', ans); else save('last_answers', ans);
+      if (ctx) saveFamilyPreset(ctx, ans); else save('last_answers', ans);
       stage('Изучаю вашу историю');
       events = ctx ? collectFamily(ctx) : collect();
     } catch (eC) { noteError('run:collect', eC); fail('error'); return; }
@@ -4256,6 +4529,28 @@
     try { Lampa.Storage.set(key, value); } catch (e) {}
   }
 
+  // Пресет семейной анкеты хранится отдельно; повтор всегда требует подтверждения возраста.
+  function saveFamilyPreset(ctx, answers) {
+    var a = normalizeAnswers(answers);
+    if (!familyContextLive(ctx) || a.company !== 'kids' || a.age !== ctx.age || firstMissingAnswer(a) !== -1) throw new Error('family_context');
+    a.t = now(); contextSave(ctx, 'last_answers', a);
+  }
+  function latestFamilyPreset() {
+    var owner = familyOwner(), latest = null;
+    if (owner === null) return null;
+    for (var i = 0; i < AGE_ITEMS.length; i++) {
+      try {
+        var ctx = { owner: owner, age: AGE_ITEMS[i].value }, a = contextStore(ctx, 'last_answers', null);
+        if (a && typeof a.t === 'number' && (!latest || a.t > latest.t)) latest = a;
+      } catch (e) { log('family preset unavailable', e); }
+    }
+    return latest && familyOwner() === owner ? normalizeAnswers(latest) : null;
+  }
+  function presetStep(a) {
+    var missing = firstMissingAnswer(a);
+    return a.company === 'kids' && a.time ? 2 : missing;
+  }
+
   function wizardDescribe(ans, n) {
     var out = [], steps = wizardSteps(ans);
     for (var i = 0; i < steps.length && (n === undefined || i < n); i++) {
@@ -4549,6 +4844,7 @@
     var restartTaste = false;
     var step = 0;
     var ans = {};
+    var wizardOwner = familyOwner();
     var state = null;
     var current = null;       // карточка, показанная в блоке описания
     var heroEl, bgA, bgB, bgFront = 0, cardEls = [];
@@ -4840,9 +5136,25 @@
         if (prev.time && prev.company && (prev.mood || prev.company === 'kids')) {
           var lastBtn = $('<div class="pkr-last selector">' + svg('refresh') +
             '<span><b>Как в прошлый раз</b><i>' + esc(wizardDescribe(prev).join(' · ')) + '</i></span></div>');
-          lastBtn.on('hover:enter', safeUi(function () { ans = extend(prev, {}); startRun(); }, 'last'));
+          lastBtn.on('hover:enter', safeUi(function () {
+            if (view !== 'wizard' || step !== 0 || !lastBtn.closest(body).length) return;
+            if (familyOwner() !== wizardOwner) return renderError('profile_changed');
+            ans = extend(prev, {}); var ps = presetStep(ans);
+            if (ps !== -1) renderWizard(ps); else startRun();
+          }, 'last'));
           bindFocus(lastBtn);
           wrap.append(lastBtn);
+        }
+        var familyPrev = latestFamilyPreset();
+        if (familyPrev) {
+          var familyBtn = $('<div class="pkr-last selector">' + svg('refresh') +
+            '<span><b>Повторить семейный подбор</b><i>' + esc(wizardDescribe(familyPrev).join(' · ')) + '</i></span></div>');
+          familyBtn.on('hover:enter', safeUi(function () {
+            if (view !== 'wizard' || step !== 0 || !familyBtn.closest(body).length) return;
+            if (familyOwner() !== wizardOwner) return renderError('profile_changed');
+            ans = normalizeAnswers(familyPrev); renderWizard(2);
+          }, 'family:last'));
+          bindFocus(familyBtn); wrap.append(familyBtn);
         }
       }
 
@@ -4857,6 +5169,7 @@
           else if (def.key === 'age' && ans.age === undefined && ageHint === item.value) focusEl = tile;
           tile.on('hover:enter', safeUi(function () {
             if (view !== 'wizard' || step !== n || !tile.closest(body).length) return;
+            if ((ans.company === 'kids' || (def.key === 'company' && item.value === 'kids')) && familyOwner() !== wizardOwner) return renderError('profile_changed');
             ans = chooseAnswer(ans, def.key, item.value);
             if (def.key === 'age') rememberFamilyAge(ans.age);
             if (n < wizardSteps(ans).length - 1) renderWizard(n + 1);
@@ -5014,6 +5327,7 @@
       ans = normalizeAnswers(ans);
       var missing = firstMissingAnswer(ans);
       if (missing !== -1) return renderWizard(missing);
+      if (ans.company === 'kids' && (wizardOwner === null || familyOwner() !== wizardOwner)) return renderError('profile_changed');
       if (FAMILY_STAGE_A && ans.company === 'kids') return renderFamilyPending();
       renderLoading();
       run(ans, {
@@ -5031,10 +5345,11 @@
 
     // Промежуточная DEV-сборка: показываем ответы, но не запускаем старый детский алгоритм.
     function renderFamilyPending() {
+      try { saveFamilyPreset(familyContext(ans), ans); } catch (e) { noteError('family:preset', e); return renderError('error'); }
       view = 'family_pending';
       state = null; current = null;
       var wrap = $('<div class="pkr-empty">' + svg('kids') +
-        '<div class="pkr-empty__title">Семейный режим — этап C.1</div>' +
+        '<div class="pkr-empty__title">Семейный режим — этап C.2</div>' +
         '<div class="pkr-empty__text">' + esc(wizardDescribe(ans).join(' · ')) + '</div>' +
         '<div class="pkr-empty__text">Ответы приняты. Подбор временно отключён до проверки нового возрастного фильтра и семейной модели.</div></div>');
       var actions = $('<div class="pkr-actions"></div>');
@@ -5543,7 +5858,10 @@
       if (this.activity && this.activity.loader) this.activity.loader(false);
 
       var preset = object && object.answers;
-      if (preset && typeof preset === 'object') { ans = normalizeAnswers(preset); startRun(); }
+      if (preset && typeof preset === 'object') {
+        ans = normalizeAnswers(preset); var ps = presetStep(ans);
+        if (ans.company === 'kids' && ps !== -1) renderWizard(ps); else startRun();
+      }
       else if (needsTaste()) renderTaste();
       else renderWizard(0);
 
@@ -5622,14 +5940,17 @@
     saveFeedback(fb, ctx);
     forgetIgnored(it.k, ctx);   // открыл — значит, интересен: штраф «пропускаемого» снимается
 
-    Lampa.Activity.push({
+    var activity = {
       url: '',
       component: 'full',
       id: it.id,
       method: it.type,
       card: it.c.card || { id: it.id },
       source: 'tmdb'
-    });
+    };
+    if (ctx) familyPlayback.arm(it, ctx, activity);
+    else familyPlayback.stop();
+    try { Lampa.Activity.push(activity); } catch (e) { familyPlayback.stop(); throw e; }
   }
 
   function openPicker(answers) {
@@ -5773,12 +6094,13 @@
     Durable.load('journal', []);
     Durable.load('kpmap', {});
     try {
-      window.addEventListener('pagehide', function () { Durable.flushAll(); });
+      window.addEventListener('pagehide', function () { familyPlayback.stop(); Durable.flushAll(); });
       document.addEventListener('visibilitychange', function () { if (document.hidden) Durable.flushAll(); });
     } catch (e) {}
     try { Lampa.Component.add('lampa_picker', PickerComponent); } catch (e) { log('component error', e); }
     addMenu();
     addSettings();
+    familyPlayback.install();
     // Случайная задержка 30–120 с, чтобы запуски у разных пользователей не совпадали
     setTimeout(function () { Cache.init(warmup); }, 30000 + Math.floor(Math.random() * 90000));
     log('ready', VERSION);
