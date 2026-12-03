@@ -11,8 +11,8 @@
   window.lampa_picker_loaded = true;
 
   var VERSION = '0.14.0-dev';
-  // Контрольные точки A–E.1: семейный конвейер закрыт до сквозной проверки E.2.
-  var FAMILY_STAGE_A = true;
+  // E.2: аварийный стоп семейной выдачи. DEV допущен к ручной приёмке F после сквозных проверок.
+  var FAMILY_STAGE_A = false;
   // Тестовая сборка (picker-dev.js): видна в меню, чтобы не перепутать с рабочей
   var DEV = /-dev$/.test(VERSION);
   var TITLE = 'Что посмотреть' + (DEV ? ' (dev)' : '');
@@ -941,7 +941,7 @@
   // Версия нужна, чтобы неполные старые det2-карточки не считались проверенными.
   var FAMILY_CERT_VERSION = 1;
   function familyCertOf(type, d) {
-    var result = { v: FAMILY_CERT_VERSION, type: type, ru: [], us: [], complete: false };
+    var result = { v: FAMILY_CERT_VERSION, type: type, ru: [], us: [], complete: false, adult: typeof d.adult === 'boolean' ? d.adult : null };
     var list = type === 'movie' ? (d.release_dates && d.release_dates.results) : (d.content_ratings && d.content_ratings.results);
     if (!isArray(list)) return result;
     result.complete = true;
@@ -1037,6 +1037,7 @@
       max = max === null ? age : Math.max(max, age);
     }
     var cert = c.familyCert;
+    if (cert && cert.adult === true) return { status: 'DENY', reason: 'kids_adult', age: 18, evidence: evidence };
     if (cert && cert.v === FAMILY_CERT_VERSION && cert.type === c.type && isArray(cert.ru) && isArray(cert.us)) {
       cert.ru.forEach(function (v) { add('TMDB_RU', v, familyRuAge(v)); });
       cert.us.forEach(function (v) { add('TMDB_US', v, familyUsAge(c.type, v)); });
@@ -1235,11 +1236,11 @@
       fired = true; clearTimeout(timer);
       if (alive && !alive()) return;
       var ready = list.filter(function (it) { return it && it.c && (it.c.type !== 'movie' || it.c.familyCubChecked); });
-      if (timedOut) return cb({ got: ready.filter(function (it) { return !!it.c.moods; }).length, asked: 0 });
+      if (timedOut || off) return cb({ got: ready.filter(function (it) { return !!it.c.moods; }).length, asked: 0 });
       attachCubMeta(ready, cb, alive);
     }
-    list.forEach(function (it) { if (it && it.c) it.c.familyCubChecked = it.c.type !== 'movie' || off; });
-    if (off || !left) return finish(false);
+    list.forEach(function (it) { if (it && it.c) it.c.familyCubChecked = it.c.type !== 'movie'; });
+    if (!left) return finish(false);
     timer = setTimeout(function () { finish(true); }, CUB_META_DEADLINE);
     movies.forEach(function (it) {
       Cache.get('cub:' + it.id, 30 * DAY, function (hit, why) {
@@ -1371,20 +1372,26 @@
   function familyDetails(type, id, cb, alive) {
     var ck = 'fdet1:' + tmdbLang() + ':' + type + ':' + id;
     var old = 'det2:' + tmdbLang() + ':' + type + ':' + id;
-    Cache.get(ck, 30 * DAY, function (hit) {
+    Cache.get(ck, 30 * DAY, function (hit, why) {
       if (alive && !alive()) return;
-      Cache.get(old, 30 * DAY, function (prev) {
+      if (why === 'timeout') return cb(null);
+      Cache.get(old, 30 * DAY, function (prev, prevWhy) {
         if (alive && !alive()) return;
+        if (prevWhy === 'timeout') return cb(null);
         var good = familyDetailsValid(hit, type, id), oldGood = familyDetailsValid(prev, type, id);
-        if (good || oldGood) {
-          var out = familyDetailsCopy(good ? hit : prev);
-          if (good && oldGood) {
-            // В двух действующих кешах могут быть разные маркировки. Не теряем более строгую.
-            var f = extend({}, out.familyCert);
-            f.ru = f.ru.concat(prev.familyCert.ru); f.us = f.us.concat(prev.familyCert.us);
-            out.familyCert = f;
-          }
-          return cb(out);
+        function mergeEvidence(out, prior) {
+          if (!prior || !familyDetailsValid(prior, type, id)) return out;
+          var f = extend({}, out.familyCert);
+          f.ru = f.ru.concat(prior.familyCert.ru); f.us = f.us.concat(prior.familyCert.us);
+          if (prior.familyCert.adult === true) f.adult = true;
+          out.familyCert = f; return out;
+        }
+        function current(c) { return c && Object.prototype.hasOwnProperty.call(c.familyCert, 'adult'); }
+        // Старые det2/fdet1 без adult перепроверяем; известные строгие маркировки не теряем.
+        if ((good && current(hit)) || (oldGood && current(prev))) {
+          var useHit = good && current(hit);
+          var out = familyDetailsCopy(useHit ? hit : prev);
+          return cb(mergeEvidence(out, useHit ? prev : hit));
         }
         var append = type === 'movie' ? 'keywords,credits,release_dates,external_ids' : 'keywords,credits,content_ratings,external_ids';
         Net.get(tmdbUrl(type + '/' + id, { append_to_response: append }), function (d) {
@@ -1392,6 +1399,8 @@
           var c = null;
           try { if (d && d.id === id) c = compact(type, d); } catch (e) { noteError('family.details', e); }
           if (!familyDetailsValid(c, type, id)) return cb(null);
+          // Сохраняем объединённые доказательства: более мягкий ответ не отменяет известное ограничение.
+          c = mergeEvidence(mergeEvidence(c, hit), prev);
           Cache.set(ck, c);
           cb(familyDetailsCopy(c));
         }, function () { cb(null); });
@@ -2531,6 +2540,7 @@
   function preReason(it, ex, ans) {
     if (ex[it.k]) return ex[it.k];
     var r = it.r || {};
+    if (ans.company === 'kids' && r.adult === true) return 'kids_adult';
     // В TMDB News/Talk не имеют аналога в фильмах и теряются при нормализации.
     if (it.type === 'tv' && tvExcluded(r.genre_ids || r.genres)) return 'tv_talk_news';
     // Начатое (в том числе онлайн, мимо истории Lampa) не предлагаем никогда
@@ -2600,6 +2610,7 @@
 
   function familyFinalReason(it, ans, profile) {
     if (!it || !familyDetailsValid(it.c, it.type, it.id) || it.k !== keyOf(it.type, it.id)) return 'kids_identity';
+    if (it.r && it.r.adult === true) return 'kids_adult';
     if (it.c.familyKpChecked !== true || it.c.familyCubChecked !== true) return 'kids_unconfirmed';
     return postReason(it, ans, profile, true);
   }
@@ -3554,7 +3565,7 @@
   function run(ans, h) {
     h = h || {};
     ans = normalizeAnswers(ans);
-    // Включая прямой публичный API run(): ни одного семейного запроса/записи в A.
+    // Общая валидация ответов и аварийный стоп, включая публичный API run().
     var blocked = firstMissingAnswer(ans) !== -1 ? 'answers' : (FAMILY_STAGE_A && ans.company === 'kids' ? 'family_stage_a' : null);
     if (blocked) { if (h.error) h.error(blocked); return; }
     var token = ++runToken;
@@ -3663,7 +3674,7 @@
           }, 'details'), ans.company === 'kids', alive);
         };
 
-        var kpBefore = 0, kpBudget = { kids: ans.company === 'kids' };   // общий бюджет КП на подбор: оценки + возраст
+        var kpBefore = 0, kpBudget = { kids: ans.company === 'kids', alive: ctx ? alive : null };   // общий бюджет КП на подбор: оценки + возраст
         var cubStat = { got: 0, asked: 0 };
         // Отменённый подбор не тратит квоту КП и слоты CUB: guard не вызывает шаг, если подбор уже не живой
         var afterDetails = guard(function () {
@@ -4322,7 +4333,7 @@
   // Можно ли ещё запрашивать (без списания)
   function kpCan(ctx) {
     if (!kpKey() || kpOffline() || kpPauseUntil > now()) return false;
-    if (ctx && ctx.done) return false;
+    if (ctx && (ctx.done || (ctx.alive && !ctx.alive()))) return false;
     var q = kpQuota();
     return !q.blocked && q.n < kpLimit() && !(ctx && q.n >= ctx.cap);
   }
@@ -4686,7 +4697,7 @@
     var fired = false, ctx = kpContext(), timer;
     // Без установленного общего потолка не начинаем новый бюджет.
     ctx.cap = budget && typeof budget.cap === 'number' ? Math.min(ctx.cap, budget.cap) : kpQuota().n;
-    ctx.family = true;
+    ctx.family = true; ctx.alive = budget && budget.alive;
     function finish() {
       if (fired) return;
       fired = true; ctx.done = true; clearTimeout(timer); KpNet.dropCtx(ctx); cb();
@@ -4696,7 +4707,7 @@
     if (!left) return finish();
     timer = setTimeout(finish, KIDS_AGE_DEADLINE);
     function ready() {
-      if (fired || ctx.done) return;
+      if (fired || ctx.done || (ctx.alive && !ctx.alive())) return finish();
       var todo = all.filter(function (it) {
         var c = it.c;
         return c.familyKpChecked && !familyKpCertValid(c, c.familyKpCert) && !familyKpCertValid(c, c.familyKpCachedCert) &&
@@ -4710,7 +4721,7 @@
           (function (it) {
             running++;
             familyKpLookup(it, function (rec) {
-              if (!fired && !ctx.done && familyKpCertValid(it.c, rec)) {
+              if (!fired && !ctx.done && (!ctx.alive || ctx.alive()) && familyKpCertValid(it.c, rec)) {
                 it.c.familyKpCert = rec;
                 Cache.set(familyKpKey(it.c), rec);
               }
@@ -4725,7 +4736,7 @@
       var c = it.c;
       c.familyKpChecked = false;
       function read(hit, why) {
-        if (fired || ctx.done) return;
+        if (fired || ctx.done || (ctx.alive && !ctx.alive())) return;
         if (familyKpCertValid(c, hit)) c.familyKpCachedCert = hit;
         // При явном таймауте кеша не считаем проверку законченной.
         c.familyKpChecked = why !== 'timeout';
@@ -4747,7 +4758,7 @@
     var fired = false, timedOut = false;
     var ctx = kpContext();
     // «С детьми»: общий потолок подбора делится — часть остаётся возрасту с КП (attachKidsAge)
-    if (budget) { budget.cap = ctx.cap; if (budget.kids) { ctx.family = true; ctx.cap -= Math.floor(kpRunBudget() * KIDS_AGE_SHARE); } }
+    if (budget) { budget.cap = ctx.cap; if (budget.kids) { ctx.family = true; ctx.alive = budget.alive; ctx.cap -= Math.floor(kpRunBudget() * KIDS_AGE_SHARE); } }
     var todo = list.slice().sort(function (a, b) { return b.score - a.score; })
       .slice(0, KP_FINALISTS).filter(function (it) { return it.c && !it.rt && !it.kpTried; });
     var finish = function () {
@@ -5467,6 +5478,10 @@
     // ---- мастер
 
     function renderWizard(n) {
+      // Новый мастер после смены профиля не наследует ответы предыдущего владельца.
+      if (n === 0 && wizardOwner !== familyOwner()) {
+        state = null; current = null; ans = {}; wizardOwner = familyOwner();
+      }
       view = 'wizard';
       var steps = wizardSteps(ans);
       n = Math.max(0, Math.min(n, steps.length - 1));
@@ -5712,7 +5727,7 @@
       view = 'family_pending';
       state = null; current = null;
       var wrap = $('<div class="pkr-empty">' + svg('kids') +
-        '<div class="pkr-empty__title">Семейный режим — этап E.1</div>' +
+        '<div class="pkr-empty__title">Семейный режим временно отключён</div>' +
         '<div class="pkr-empty__text">' + esc(wizardDescribe(ans).join(' · ')) + '</div>' +
         '<div class="pkr-empty__text">Ответы приняты. Подбор временно отключён до проверки нового возрастного фильтра и семейной модели.</div></div>');
       var actions = $('<div class="pkr-actions"></div>');
@@ -6037,7 +6052,7 @@
       var fb = feedback(ctx);
       if (kind === 'reject') {
         var rec = { t: now(), card: miniCard(it.c) };
-        if (reason) { rec.r = reason; rec.m = ans.mood; rec.co = ans.company; }
+        if (reason) { var contextAns = ctx ? state.ans : ans; rec.r = reason; rec.m = contextAns.mood; rec.co = contextAns.company; }
         fb.rejected[it.k] = rec;
       }
       else fb.seen[it.k] = { t: now(), card: miniCard(it.c) };
@@ -6237,6 +6252,10 @@
       active = true;
       startedOnce = true;
       if (restartTaste) { restartTaste = false; renderTaste(); }
+      if ((state && state.familyCtx && !familyContextLive(state.familyCtx)) ||
+          (ans.company === 'kids' && wizardOwner !== familyOwner())) {
+        state = null; current = null; ans = {}; wizardOwner = familyOwner(); renderWizard(0);
+      }
       Lampa.Controller.add('content', {
         link: self,
         toggle: function () {
