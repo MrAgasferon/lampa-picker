@@ -3840,13 +3840,30 @@
 
   // Только подсказка фокуса, не автоматический выбор. Не трогаем legacy_owner/вкус.
   function familyAgeKey() { return NS + 'family_age_hint_' + encodeURIComponent(String(profileId())); }
+  function parseFamilyAgeHint(value) {
+    // Старое хранилище могло вернуть числовую строку как число после перезапуска.
+    if (typeof value === 'string' && (value.charAt(0) === '{' || value.charAt(0) === '"')) {
+      try { value = JSON.parse(value); } catch (e) { return null; }
+    }
+    if (value && typeof value === 'object' && !isArray(value)) value = value.age;
+    if (typeof value === 'number') value = String(value);
+    return hasAnswer(AGE_ITEMS, value) ? value : null;
+  }
   function familyAgeHint() {
-    try { var a = Lampa.Storage.get(familyAgeKey(), null); return hasAnswer(AGE_ITEMS, a) ? a : null; }
-    catch (e) { return null; }
+    var legacy = familyAgeKey(), key = legacy + '_v2', a = null;
+    // Постоянный локальный ключ, независимый от кеша Lampa.Storage.
+    try { a = parseFamilyAgeHint(window.localStorage.getItem(key)); } catch (e) {}
+    if (a !== null) return a;
+    try { a = parseFamilyAgeHint(Lampa.Storage.get(key, null)); } catch (e) {}
+    if (a !== null) return a;
+    // Совместимость с предыдущей сборкой A; никогда не берём данные другого профиля.
+    try { return parseFamilyAgeHint(Lampa.Storage.get(legacy, null)); } catch (e) { return null; }
   }
   function rememberFamilyAge(a) {
     if (!hasAnswer(AGE_ITEMS, a)) return;
-    try { Lampa.Storage.set(familyAgeKey(), a); } catch (e) {}
+    var key = familyAgeKey() + '_v2', value = { age: a };
+    try { window.localStorage.setItem(key, JSON.stringify(value)); return; } catch (e) {}
+    try { Lampa.Storage.set(key, value); } catch (e) {}
   }
 
   function wizardDescribe(ans, n) {
@@ -4440,13 +4457,14 @@
       }
 
       var tiles = $('<div class="pkr-tiles"></div>');
+      var ageHint = def.key === 'age' && ans.age === undefined ? familyAgeHint() : null;
       for (var t = 0; t < def.items.length; t++) {
         (function (item) {
           var tile = $('<div class="pkr-tile selector">' + svg(item.icon) +
             '<div class="pkr-tile__title">' + esc(item.title) + '</div>' +
             (item.hint ? '<div class="pkr-tile__hint">' + esc(item.hint) + '</div>' : '') + '</div>');
           if (ans[def.key] === item.value) { tile.addClass('is-chosen'); focusEl = tile; }
-          else if (def.key === 'age' && ans.age === undefined && familyAgeHint() === item.value) focusEl = tile;
+          else if (def.key === 'age' && ans.age === undefined && ageHint === item.value) focusEl = tile;
           tile.on('hover:enter', safeUi(function () {
             if (view !== 'wizard' || step !== n || !tile.closest(body).length) return;
             ans = chooseAnswer(ans, def.key, item.value);
