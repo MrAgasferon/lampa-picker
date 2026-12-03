@@ -11,7 +11,7 @@
   window.lampa_picker_loaded = true;
 
   var VERSION = '0.14.0-dev';
-  // Контрольная точка A: семейный конвейер заблокирован до нового фильтра и изоляции данных.
+  // Контрольные точки A/B/C: семейный конвейер заблокирован до безопасного допуска и изоляции данных.
   var FAMILY_STAGE_A = true;
   // Тестовая сборка (picker-dev.js): видна в меню, чтобы не перепутать с рабочей
   var DEV = /-dev$/.test(VERSION);
@@ -618,6 +618,77 @@
     return null;
   }
 
+  // B.1: отдельное доказательство возрастной маркировки. cert сохраняется для взрослой модели.
+  // Версия нужна, чтобы неполные старые det2-карточки не считались проверенными.
+  var FAMILY_CERT_VERSION = 1;
+  function familyCertOf(type, d) {
+    var result = { v: FAMILY_CERT_VERSION, type: type, ru: [], us: [] };
+    var list = type === 'movie' ? (d.release_dates && d.release_dates.results) : (d.content_ratings && d.content_ratings.results);
+    if (!isArray(list)) return result;
+    function add(target, value) {
+      if (typeof value !== 'string') return;
+      value = value.replace(/^\s+|\s+$/g, '');
+      if (value && target.indexOf(value) === -1) target.push(value);
+    }
+    for (var i = 0; i < list.length; i++) {
+      var row = list[i];
+      if (!row || (row.iso_3166_1 !== 'RU' && row.iso_3166_1 !== 'US')) continue;
+      var target = row.iso_3166_1 === 'RU' ? result.ru : result.us;
+      if (type === 'movie') {
+        var dates = row.release_dates;
+        if (isArray(dates)) for (var j = 0; j < dates.length; j++) if (dates[j]) add(target, dates[j].certification);
+      } else if (type === 'tv') add(target, row.rating);
+    }
+    return result;
+  }
+
+  function familyRuAge(value) {
+    // Только точные значения шкалы RU; parseInt('6xyz') недопустим.
+    if (typeof value !== 'string') return null;
+    var m = /^(0|6|12|16|18)\+?$/.exec(value.replace(/^\s+|\s+$/g, ''));
+    return m ? Number(m[1]) : null;
+  }
+
+  var FAMILY_US_MOVIE = { G: 0, PG: 6, 'PG-13': 16, R: 18, 'NC-17': 18 };
+  var FAMILY_US_TV = { 'TV-Y': 0, 'TV-G': 0, 'TV-Y7': 12, 'TV-Y7-FV': 12, 'TV-PG': 6, 'TV-14': 16, 'TV-MA': 18 };
+  function familyUsAge(type, value) {
+    if (typeof value !== 'string') return null;
+    var map = type === 'movie' ? FAMILY_US_MOVIE : type === 'tv' ? FAMILY_US_TV : null;
+    var key = value.replace(/^\s+|\s+$/g, '').toUpperCase();
+    return map && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
+  }
+  function familyKpAgeOf(j) {
+    if (!j || typeof j.ratingAgeLimits !== 'string') return null;
+    var m = /^age(0|6|12|16|18)$/.exec(j.ratingAgeLimits);
+    return m ? Number(m[1]) : null;
+  }
+
+  // UNKNOWN не допускается к показу; на предварительном этапе его можно уточнять.
+  // Старый kpAge и cert не используются как подтверждение: их происхождение/полнота не гарантированы.
+  function familyAgeDecision(c, selected) {
+    if (['0', '6', '12', '16'].indexOf(selected) === -1) return { status: 'DENY', reason: 'kids_age_context', age: null, evidence: [] };
+    if (!c || (c.type !== 'movie' && c.type !== 'tv')) return { status: 'UNKNOWN', reason: 'kids_unconfirmed', age: null, evidence: [] };
+    var max = null, evidence = [];
+    function add(source, label, age) {
+      if ([0, 6, 12, 16, 18].indexOf(age) === -1) return;
+      evidence.push({ source: source, label: label, age: age });
+      max = max === null ? age : Math.max(max, age);
+    }
+    var cert = c.familyCert;
+    if (cert && cert.v === FAMILY_CERT_VERSION && cert.type === c.type && isArray(cert.ru) && isArray(cert.us)) {
+      cert.ru.forEach(function (v) { add('TMDB_RU', v, familyRuAge(v)); });
+      cert.us.forEach(function (v) { add('TMDB_US', v, familyUsAge(c.type, v)); });
+    }
+    // B.2 будет наполнять только после проверки идентичности карточки КП и версии кеша.
+    var kp = c.familyKpCert;
+    if (kp && kp.v === FAMILY_CERT_VERSION && kp.type === c.type && kp.tmdbId === c.id && typeof c.id === 'number' && c.id > 0) {
+      add('KP', String(kp.age) + '+', kp.age);
+    }
+    if (max === null) return { status: 'UNKNOWN', reason: 'kids_unconfirmed', age: null, evidence: evidence };
+    if (max > Number(selected)) return { status: 'DENY', reason: 'kids_cert', age: max, evidence: evidence };
+    return { status: 'ALLOW', reason: '', age: max, evidence: evidence };
+  }
+
   // Одна шкала возраста для российских и американских рейтингов. PG-13 = 12+, как обещает плитка «до 12+»
   var US_AGE = { 'G': 0, 'TV-Y': 0, 'TV-G': 0, 'TV-Y7': 7, 'TV-Y7-FV': 7, 'PG': 8, 'TV-PG': 10,
     'PG-13': 12, 'TV-14': 14, 'R': 17, 'TV-MA': 17, 'NC-17': 18 };
@@ -865,6 +936,7 @@
       names: names,
       lang: d.original_language || '',
       cert: certOf(type, d),
+      familyCert: familyCertOf(type, d),
       moods: null,
       coll: d.belongs_to_collection ? d.belongs_to_collection.id : null,
       imdb: (d.external_ids && d.external_ids.imdb_id) || d.imdb_id || null,
@@ -1849,16 +1921,8 @@
 
     if (ans.company === 'kids') {
       if (c.moods && ((mv(c, 'fear') || 0) > 6 || (mv(c, 'violence') || 0) > 5 || (mv(c, 'profanity') || 0) > 3 || (mv(c, 'sex') || 0) > 2)) return 'kids_moods';
-      // Возраст — самый строгий из TMDB (RU/US) и Кинопоиска
-      var age = ageOf(c.cert);
-      var kpKnown = typeof c.kpAge === 'number';
-      if (kpKnown && c.kpAge >= 0) age = Math.max(age === null ? 0 : age, c.kpAge);
-      if (age === null || age > KIDS_MAX_AGE) return kpKnown && c.kpAge > KIDS_MAX_AGE ? 'kids_kp_age' : 'kids_cert';
-      // Подтверждения нет (КП не ответил, российского рейтинга нет) — по одному американскому рейтингу
-      // пускаем только G/PG: PG-13 у TMDB бывает и у того, что на КП 18+
-      var ruKnown = ruAgeKnown(c);
-      // Решаем только на финальной проверке — до неё КП ещё не спрашивали
-      if (final && !kpKnown && !ruKnown && age > KIDS_UNCONFIRMED_MAX) return 'kids_unconfirmed';
+      var admission = familyAgeDecision(c, ans.age);
+      if (admission.status === 'DENY' || (final && admission.status !== 'ALLOW')) return admission.reason;
       if (c.genres.indexOf(27) > -1 || c.genres.indexOf(10752) > -1) return 'kids_genre';
     }
 
@@ -4644,7 +4708,7 @@
       view = 'family_pending';
       state = null; current = null;
       var wrap = $('<div class="pkr-empty">' + svg('kids') +
-        '<div class="pkr-empty__title">Семейный режим — этап A</div>' +
+        '<div class="pkr-empty__title">Семейный режим — этап B.1</div>' +
         '<div class="pkr-empty__text">' + esc(wizardDescribe(ans).join(' · ')) + '</div>' +
         '<div class="pkr-empty__text">Ответы приняты. Подбор временно отключён до проверки нового возрастного фильтра и семейной модели.</div></div>');
       var actions = $('<div class="pkr-actions"></div>');
