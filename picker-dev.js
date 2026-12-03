@@ -11,7 +11,7 @@
   window.lampa_picker_loaded = true;
 
   var VERSION = '0.14.0-dev';
-  // Контрольные точки A/B/C/D: семейный конвейер заблокирован до безопасного допуска и изоляции данных.
+  // Контрольные точки A–E.1: семейный конвейер закрыт до сквозной проверки E.2.
   var FAMILY_STAGE_A = true;
   // Тестовая сборка (picker-dev.js): видна в меню, чтобы не перепутать с рабочей
   var DEV = /-dev$/.test(VERSION);
@@ -2072,6 +2072,7 @@
       profile.recentDecades = uniq(profile.recentDecades.concat(rf.decade));
     }
 
+    if (ctx) profile.familyTaste = familyTasteModel(events, profile);
     return profile;
   }
 
@@ -2955,7 +2956,189 @@
     return 1 - (1 - DISLIKE_MULT) * t;
   }
 
+  // E.1: отдельный скоринг семейного режима. Никаких записей во взрослый профиль.
+  // Сглаженные реальные сигналы, а не нормализация редкого жанра до -1.
+  function familyTasteModel(events, profile) {
+    var f = {}, mass = 0, pos = 0, anim = 0;
+    each(AFFINITY_COEF, function (_, t) { f[t] = Object.create(null); });
+    (events || []).forEach(function (e) {
+      if (!e.c || typeof e.s !== 'number' || !isFinite(e.s) || !e.s || !isFinite(e.date) || e.date > now()) return;
+      var w = clamp(e.s, -1, 1) * decay(e.date);
+      var feats = featuresOf(e.c);
+      if (!Object.keys(feats).some(function (t) { return feats[t].length > 0; })) return;
+      mass += Math.abs(w);
+      if (w > 0) { pos += w; if (isAnimated(e.c)) anim += w; }
+      each(feats, function (vals, t) {
+        uniq(vals).forEach(function (x) { f[t][x] = (f[t][x] || 0) + w; });
+      });
+    });
+    // Повторные явные отказы по жанру остаются отрицательным сигналом только своего контекста.
+    each((profile && profile.rejGenres) || {}, function (n, g) {
+      if (n >= REJECT_GENRE_MIN) f.genre[g] = Math.min(f.genre[g] || 0, -Math.min(3, REJECT_GENRE_STEP * (n - 1)));
+    });
+    each(f, function (vals) { each(vals, function (v, k) { vals[k] = v / (1 + Math.abs(v)); }); });
+    return { f: f, confidence: clamp(mass / 4, 0, 1), formatConfidence: clamp(pos / 4, 0, 1), animShare: pos > 0 ? anim / pos : null };
+  }
+
+  // Только явные взрослые положительные сигналы: общая пассивная история и семейные контексты
+  // не читаются. Никакого collect()/buildProfile() взрослого, запросов или записи ключей.
+  function familyAdultSnapshot() {
+    var by = {}, events = [], t = now();
+    function add(card, w, date) {
+      var k = familyMediaKey(card);
+      if (!k || !isFinite(date) || date <= 0 || date > t) return;
+      if (!by[k] || by[k].s < w) by[k] = { card: card, s: w, date: date };
+    }
+    ['like', 'viewed'].forEach(function (ft) {
+      favList(ft).forEach(function (card) { add(card, SIGNALS[ft], t); });
+    });
+    // nsKey() может назначить владельца legacy-данных даже при чтении. Семейный
+    // подбор этого не делает: без подтверждённого владельца используем только явные списки.
+    var fb = {};
+    try {
+      var owner = familyOwner(), legacy = Lampa.Storage.get(NS + 'legacy_owner', 0);
+      if (owner !== null && (owner === '0' || legacy)) {
+        var fk = owner === '0' || String(legacy) === owner ? NS + 'feedback' : NS + 'p' + owner + '_feedback';
+        var raw = Lampa.Storage.get(fk, {});
+        if (typeof raw === 'string') raw = JSON.parse(raw);
+        if (familyRecord(raw)) fb = raw;
+      }
+    } catch (x) { /* нет сигнала */ }
+    var rejected = fb.rejected || {};
+    each(fb.opened || {}, function (r, k) {
+      if (!r || !r.card || (rejected[k] && rejected[k].t >= r.t)) return;
+      // miniCard старого Picker не содержит source; это собственная запись feedback,
+      // но проверяем совпадение канонического ключа, типа и идентификатора.
+      var card = r.card;
+      if (card.source === undefined && (card.method === 'movie' || card.method === 'tv')) card = extend(card, { source: 'tmdb' });
+      if (familyMediaKey(card) === k) add(card, 0.5, r.t);
+    });
+    each(by, function (e) {
+      // cardCompact не запрашивает сеть. Не меняем счётчик исправлений взрослых дат.
+      if (typeof (e.card.release_date || e.card.first_air_date || '') !== 'string') return;
+      try { e.c = cardCompact(e.card); events.push(e); } catch (x) { /* пропускаем */ }
+    });
+    var model = familyTasteModel(events, null);
+    // Снимок хранится только в памяти текущего подбора. Отсутствие жанров/других признаков — нет сигнала.
+    return model.confidence > 0 ? model : null;
+  }
+
+  function familyMatch(c, model, positiveOnly) {
+    if (!model || !model.f) return positiveOnly ? 0 : 0.5;
+    var total = 0, f = featuresOf(c);
+    each(AFFINITY_COEF, function (coef, t) {
+      var vals = f[t], sum = 0;
+      if (!vals.length) return;
+      vals.forEach(function (id) {
+        var v = (model.f[t] || {})[id] || 0;
+        sum += positiveOnly ? Math.max(0, v) : v;
+      });
+      total += coef * sum / vals.length;
+    });
+    return positiveOnly ? clamp(total, 0, 1) : clamp(0.5 + 0.5 * total, 0, 1);
+  }
+
+  function familyWeights(profile) {
+    var a = profile.familyTaste ? profile.familyTaste.confidence : 0;
+    a = clamp(a || 0, 0, 1);
+    var w = { q: 0.40 - 0.10 * a, a: 0.25 * a, m: 0.30 - 0.10 * a, f: 0.20 - 0.05 * a, adult: 0.10 };
+    // Если взрослого вкуса нет, пропорционально перераспределяем его долю.
+    if (!profile.familyAdult || !(profile.familyAdult.confidence > 0)) {
+      w.adult = 0;
+      ['q', 'a', 'm', 'f'].forEach(function (k) { w[k] /= 0.90; });
+    }
+    return w;
+  }
+
+  function familyMood(c, ans, profile) {
+    if (ans.mood === 'any') return 0.5;
+    if (ans.mood === 'surprise') return novelty(c, profile, ans);
+    // Семейный «Подумать» не штрафует сам семейный жанр или анимацию.
+    var weights = ans.mood === 'think' ? { 878: 0.8, 9648: 0.7, 36: 0.8, 99: 0.8, 18: 0.5, 10751: 0.25, 16: 0.25, 12: 0.2, 35: -0.15, 28: -0.3 } : (MOODS[ans.mood] || {}).w || {};
+    var max = 0, neg = 0;
+    (c.genres || []).forEach(function (g) { var v = weights[g] || 0; if (v > max) max = v; if (v < 0) neg += v; });
+    var m = clamp(0.3 + 0.7 * max + neg, 0, 1), scaled = moodFromScales(c, ans);
+    if (scaled !== null) m = clamp(0.65 * scaled + 0.35 * m, 0, 1);
+    // Не называем произвольный музыкальный фильм комедией. CUB humor может подтвердить юмор без жанра.
+    if (ans.mood === 'laugh' && c.genres.indexOf(35) < 0 && !(mv(c, 'humor') >= 7)) m = Math.min(m, 0.15);
+    return m;
+  }
+
+  function familyRelevance(c, ans) {
+    var g = c.genres || [], age = Number(ans.age), raw = c.rawGenres || [];
+    var family = g.indexOf(10751) >= 0, anim = isAnimated(c), child = raw.indexOf(10762) >= 0;
+    var adventure = g.indexOf(12) >= 0 || g.indexOf(14) >= 0, comedy = g.indexOf(35) >= 0;
+    var f = 0.25;
+    if (family) f = 0.85;
+    if (child) f = Math.max(f, age < 12 ? 0.9 : 0.55);
+    if (anim) f = Math.max(f, age < 12 ? 0.7 : 0.55);
+    if (adventure) f = Math.max(f, age < 6 && !family ? 0.4 : 0.65);
+    if (comedy) f = Math.max(f, 0.55);
+    // Это жанровая релевантность, не доказательство возрастной пригодности.
+    return clamp(f, 0, 1);
+  }
+
+  function familyScoreReason(it, p, w, profile, ans) {
+    var c = it.c;
+    if (it.wath) return INTENT_REASON[it.list] || INTENT_REASON.wath;
+    if (it.src === 'franchise') return 'Первая непросмотренная часть серии';
+    if (w.a > 0 && p.a > 0.55 && profile.familyTaste) {
+      var gs = profile.familyTaste.f.genre || {};
+      var gg = (c.genres || []).filter(function (g) { return gs[g] > 0.3 && GENRE_NAMES[g]; }).sort(function (a,b) { return gs[b]-gs[a]; });
+      if (gg.length) return 'Семейный вкус: ' + GENRE_NAMES[gg[0]].toLowerCase();
+    }
+    if (ans.mood === 'laugh' && p.m >= 0.65) {
+      if (c.genres.indexOf(35) >= 0) return 'Комедия — чтобы посмеяться';
+      if (mv(c, 'humor') >= 7) return 'Высокая оценка юмора CUB';
+    }
+    if (c.genres.indexOf(10751) >= 0) return 'Семейный жанр';
+    if ((c.rawGenres || []).indexOf(10762) >= 0) return 'Детский жанр TMDB';
+    if (p.r >= HIGH_RATING && (c.vc >= HIGH_VOTES || it.kp >= HIGH_RATING) && !(it.kp > 0 && it.kp < HIGH_RATING)) return 'Высокий рейтинг: ' + rating1(p.r) + ', ' + votesText(c.vc);
+    if (it.kp >= HIGH_KP) return 'Высоко на Кинопоиске: ' + rating1(it.kp);
+    if (p.adult > 0.1 && w.adult > 0) return 'Есть совпадения со вкусом взрослого';
+    if (p.f >= 0.65 && (c.genres.indexOf(12) >= 0 || c.genres.indexOf(14) >= 0)) return 'Приключения или фэнтези';
+    return 'Подбор по выбранным условиям';
+  }
+
+  function scoreFamily(items, profile, ans) {
+    var w = familyWeights(profile), sum = 0, count = 0;
+    items.forEach(function (it) {
+      if (!it.rt && it.c) { var cr = cachedRatings(it.c, it.k); if (cr) { cr.src = 'cache'; it.rt = cr; } }
+      if (it.c && it.c.vc > 0 && isFinite(it.c.va)) { sum += it.c.va; count++; }
+    });
+    var C = Math.min(count ? sum / count : 6, 6), off = ratingOffsets(items);
+    items.forEach(function (it) {
+      var c = it.c, q = quality(c, C, it.rt, off);
+      var a = familyMatch(c, profile.familyTaste, false), m = familyMood(c, ans, profile), f = familyRelevance(c, ans);
+      var adult = familyMatch(c, profile.familyAdult, true);
+      var p = { q: q.q, r: q.r, rc: q.corr, rb: q.boost, a: a, an: a, m: m, f: f, adult: adult,
+        n: novelty(c, profile, ans), s: 0, y: 1, d: 1, familyWeights: w };
+      it.parts = p;
+      if (q.kp) it.kp = q.kp;
+      if (q.imdb) it.imdbR = q.imdb;
+      it.score = clamp(w.q * p.q + w.a * a + w.m * m + w.f * f + w.adult * adult, 0, 1);
+      it.reason = familyScoreReason(it, p, w, profile, ans);
+    });
+    return 'family';
+  }
+
+  function familyAnimationTarget(ans, profile) {
+    var base = { '0': 0.8, '6': 0.6, '12': 0.35, '16': 0.15 }[ans.age];
+    if (typeof base !== 'number') base = 0.5;
+    var model = profile && profile.familyTaste;
+    if (!model || typeof model.animShare !== 'number') return base;
+    return clamp(base + (model.animShare - base) * 0.8 * model.formatConfidence, 0, 1);
+  }
+  function familyFormatBonus(it, shown, ans, profile) {
+    var target = familyAnimationTarget(ans, profile), n = shown.length, a = 0;
+    shown.forEach(function (x) { if (isAnimated(x.c)) a++; });
+    // Мягкая коррекция только близких кандидатов; без жёстких квот и без обязательного заполнения формата.
+    var deficit = clamp(target * (n + 1) - a, 0, 1);
+    return 0.06 * (isAnimated(it.c) ? deficit : 1 - deficit);
+  }
+
   function scoreAll(items, profile, ans) {
+    if (ans.company === 'kids') return scoreFamily(items, profile, ans);
     var pw = pickWeights(ans, profile);
     var w = pw.w;
     for (var i0 = 0; i0 < items.length; i0++) {
@@ -3184,7 +3367,7 @@
   // Вкус весомее (a +0,10 за счёт q), совпадение растягивается по процентилям, а не от минимума до максимума
   var SHADOW_SHIFT = 0.10;
   function shadowPick(items, ans, wkey) {
-    if (wkey === 'cold' || wkey === 'kids' || items.length < 6) return null;
+    if (ans && ans.company === 'kids' || wkey === 'cold' || wkey === 'kids' || items.length < 6) return null;
     var w = WEIGHTS[wkey];
     if (!w || w.q < SHADOW_SHIFT) return null;
     var w2 = extend({}, w);
@@ -3227,6 +3410,7 @@
           if (s > maxSim) maxSim = s;
         }
         var v = lambda * it.jscore - (1 - lambda) * maxSim;
+        if (state.ans && state.ans.company === 'kids') v += familyFormatBonus(it, state.shown, state.ans, state.profile);
         if (v > bestV) { bestV = v; bestI = i; }
       }
       var picked = state.rest.splice(bestI, 1)[0];
@@ -3434,6 +3618,7 @@
     probeMoods(guard(function () {
     enrichEvents(events, guard(function () {
       var profile = buildProfile(events, ctx);
+      if (ctx) profile.familyAdult = familyAdultSnapshot();
       mark('profile');
       stage('Ищу кандидатов');
 
@@ -3531,7 +3716,7 @@
 
             var st = {
               ans: ans, owner: owner, familyCtx: ctx, rest: finalList, shown: [], page: [],
-              profile: profile, wkey: wkey, cold: !(profile.pos >= 5)
+              profile: profile, wkey: wkey, cold: ctx ? !(profile.familyTaste && profile.familyTaste.confidence >= 1) : !(profile.pos >= 5)
             };
             st.journal = Journal.begin(ans, {
               wkey: wkey, ms: now() - started, tm: tm, moods: cubStat.got > 0, cub: [cubStat.got, cubStat.asked],
@@ -3540,6 +3725,8 @@
               sources: pool.__src,
               dropped: stats,
               profile: profileSummary(profile),
+              familyRanking: ctx ? { weights: familyWeights(profile), confidence: profile.familyTaste.confidence,
+                animationTarget: familyAnimationTarget(ans, profile), age: ans.age } : undefined,
               top: finalList.slice().sort(function (a, b) { return b.score - a.score; }).slice(0, 12).map(journalItem),
               shadow: shadow,
               repeats: finalList.filter(function (x) { return x.rp < 1; }).length,
@@ -3602,6 +3789,7 @@
       q: round3(p.q), a: round3(p.a), an: round3(p.an), m: round3(p.m), n: round3(p.n), s: round3(p.s), f: round3(p.f), y: round3(p.y),
       src: it.src || null,
       familyPools: it.familyLanes ? Object.keys(it.familyLanes) : undefined,
+      familyScore: p.familyWeights ? { weights: p.familyWeights, quality: round3(p.q), taste: round3(p.a), mood: round3(p.m), relevance: round3(p.f), adult: round3(p.adult) } : undefined,
       coll: c.coll || null,
       anim: isAnimated(c),
       cert: it.familyAdmission ? it.familyAdmission.evidence.map(function (e) { return e.source + ':' + e.label; }).join(' ') : (c.cert || typeof c.kpAge === 'number') ? [c.cert && c.cert.ru ? 'RU:' + c.cert.ru : '', c.cert && c.cert.us ? 'US:' + c.cert.us : '',
@@ -5524,7 +5712,7 @@
       view = 'family_pending';
       state = null; current = null;
       var wrap = $('<div class="pkr-empty">' + svg('kids') +
-        '<div class="pkr-empty__title">Семейный режим — этап D</div>' +
+        '<div class="pkr-empty__title">Семейный режим — этап E.1</div>' +
         '<div class="pkr-empty__text">' + esc(wizardDescribe(ans).join(' · ')) + '</div>' +
         '<div class="pkr-empty__text">Ответы приняты. Подбор временно отключён до проверки нового возрастного фильтра и семейной модели.</div></div>');
       var actions = $('<div class="pkr-actions"></div>');
@@ -5599,7 +5787,9 @@
 
       if (isDebug() && it.parts) {
         var p = it.parts;
-        h += '<div class="pkr-debug">Q ' + p.q.toFixed(2) + ' · A ' + p.a.toFixed(2) + ' · M ' + p.m.toFixed(2) +
+        if (p.familyWeights) h += '<div class="pkr-debug">Q ' + p.q.toFixed(2) + ' · Family ' + p.a.toFixed(2) + ' · M ' + p.m.toFixed(2) +
+          ' · Rel ' + p.f.toFixed(2) + ' · Adult ' + p.adult.toFixed(2) + ' = ' + it.score.toFixed(3) + ' [family]</div>';
+        else h += '<div class="pkr-debug">Q ' + p.q.toFixed(2) + ' · A ' + p.a.toFixed(2) + ' · M ' + p.m.toFixed(2) +
           ' · N ' + p.n.toFixed(2) + ' · S ' + p.s.toFixed(2) + ' · An ' + (p.an || 0).toFixed(2) + ' · F ' + (p.f || 0).toFixed(2) + ' = ' + it.score.toFixed(3) + ' [' + state.wkey + ']</div>';
       }
       return h;
