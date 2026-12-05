@@ -1424,7 +1424,39 @@
   function familyLocalizationReason(c) {
     return familyLocalizationCurrent(c) && c.familyLocalization.source !== 'unconfirmed' ? '' : 'kids_localization';
   }
+  // E.5: тематические признаки только семейных деталей. Имена ключевых слов TMDB,
+  // не догадки по названию/возрастной маркировке и не дополнительные запросы.
+  var FAMILY_AUDIENCE_VERSION = 1;
+  var FAMILY_TOPIC_WORDS = {
+    preschool: ['preschool', 'pre school', 'preschool education', 'toddler', 'nursery rhyme', 'kindergarten', 'learning to count', 'alphabet'],
+    child: ['children', 'children s story', 'children s book', 'based on children s book', 'fairy tale', 'magic school', 'childhood', 'school children', 'elementary school', 'talking animal', 'talking animals'],
+    youth: ['coming of age', 'teenager', 'teenagers', 'teenage life', 'teenage friendship', 'high school', 'first love', 'adolescence', 'teen drama', 'teen comedy', 'middle school'],
+    older: ['young adult', 'based on young adult novel', 'college', 'university', 'college student', 'young adulthood'],
+    family: ['family', 'family relationships', 'family adventure', 'family life', 'parent child relationship', 'siblings', 'brother sister relationship', 'father son relationship', 'mother daughter relationship'],
+    grown: ['workplace', 'office politics', 'midlife crisis', 'divorce', 'marriage crisis', 'adult animation', 'adult humor', 'adult humour']
+  };
+  function familyAudienceOf(d) {
+    var obj = d && d.keywords, raw = obj && (obj.keywords || obj.results), tags = [];
+    if (!isArray(raw)) raw = [];
+    // Не обрезаем на первых десяти словах, как общие признаки вкуса; сохраняем только категории.
+    raw.forEach(function (k) {
+      if (!k || typeof k.name !== 'string') return;
+      var word = k.name.toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/^ +| +$/g, '');
+      each(FAMILY_TOPIC_WORDS, function (words, tag) {
+        if (words.indexOf(word) >= 0 && tags.indexOf(tag) < 0) tags.push(tag);
+      });
+    });
+    tags.sort();
+    return { v: FAMILY_AUDIENCE_VERSION, tags: tags };
+  }
+  function familyAudienceCurrent(c) {
+    var a = c && c.familyAudience;
+    return !!(a && a.v === FAMILY_AUDIENCE_VERSION && isArray(a.tags) && a.tags.every(function (t) {
+      return Object.prototype.hasOwnProperty.call(FAMILY_TOPIC_WORDS, t);
+    }));
+  }
   function familyApplyLocalization(c, d, requestedLang) {
+    c.familyAudience = familyAudienceOf(d);
     var loc = familyLocalizationOf(c.type, d, requestedLang);
     // Сохраняем компактный источник доказательства, не весь ответ translations.
     c.familyLocalization = { v: loc.v, source: loc.source, checkedAt: now() };
@@ -1441,6 +1473,7 @@
     delete copy.familyKpCert; delete copy.familyKpCachedCert; delete copy.familyKpChecked; delete copy.familyCubChecked;
     if (c.card) copy.card = extend({}, c.card);
     if (c.familyLocalization) copy.familyLocalization = extend({}, c.familyLocalization);
+    if (familyAudienceCurrent(c)) copy.familyAudience = { v: c.familyAudience.v, tags: c.familyAudience.tags.slice() };
     return copy;
   }
   function familyDetails(type, id, cb, alive) {
@@ -1469,7 +1502,11 @@
         }
         // Старые det2/fdet1 без adult или E.3 перепроверяем; известные строгие маркировки не теряем.
         // det2 используется только как дополнительное возрастное доказательство.
-        if (good && current(hit)) return cb(mergeEvidence(familyDetailsCopy(hit), prev));
+        if (good && current(hit) && familyAudienceCurrent(hit)) return cb(mergeEvidence(familyDetailsCopy(hit), prev));
+        // При сетевом сбое не теряем ранее проверенную локализацию/возраст только из-за отсутствия тематики E.5.
+        function noAudienceRefresh() {
+          return cb(good && current(hit) ? mergeEvidence(familyDetailsCopy(hit), prev) : null);
+        }
         var append = type === 'movie' ? 'keywords,credits,release_dates,external_ids,translations' : 'keywords,credits,content_ratings,external_ids,translations';
         // Запоминаем язык фактического запроса, а не настройку на момент ответа.
         var requestedLang = tmdbLang();
@@ -1483,7 +1520,7 @@
           c = mergeEvidence(mergeEvidence(c, hit), prev);
           Cache.set(ck, c);
           cb(familyDetailsCopy(c));
-        }, function () { cb(null); });
+        }, function () { if (!alive || alive()) noAudienceRefresh(); });
       });
     });
   }
@@ -2263,7 +2300,7 @@
   // D: семейный поиск — собственный набор запросов. Это очередь кандидатов,
   // а не возрастное разрешение и не квоты итоговой выдачи (этап E).
   var FAMILY_POOL_REQUEST_MAX = 18, FAMILY_POOL_SEEDS = 4;
-  var FAMILY_POOL_LANES = ['intent', 'animation', 'live', 'adventure', 'series', 'classic', 'mood', 'personal'];
+  var FAMILY_POOL_LANES = ['intent', 'audience', 'animation', 'live', 'adventure', 'series', 'classic', 'mood', 'personal'];
   function familyPoolPlan(profile, ans) {
     if (!ans || ans.company !== 'kids' || firstMissingAnswer(ans) !== -1) return [];
     var types = wantedTypes(ans), plan = [], seen = {}, short = ans.time === '40';
@@ -2289,24 +2326,35 @@
       seen[key] = true;
       plan.push({ type: type, lane: lane, path: rel, params: p, src: src || 'disc', seed: seed || null });
     }
-    var younger = ans.age === '0' || ans.age === '6';
-    // Явно независимые ветви анимации и игрового семейного кино.
+    var age = ans.age, younger = age === '0' || age === '6';
+    // E.5: возрастные ветви поиска различаются до загрузки деталей. Это тематический
+    // поиск по жанрам, не предположение о возрасте допуска. TMDB TV использует свои ID.
+    var audience = {
+      '0': { movie: [[16, 10751], [10751, 10402]], tv: [[10762, 16], [10762, 10751]] },
+      '6': { movie: [[12, 10751], [16, 12]], tv: [[10762, 35], [10759, 10751]] },
+      '12': { movie: [[12, 35], [14, 10751]], tv: [[10759, 35], [10765, 10751]] },
+      '16': { movie: [[35, 18], [878, 12]], tv: [[35, 18], [10765, 18]] }
+    }[age];
+    types.forEach(function (type) {
+      audience[type].forEach(function (genres) { add(type, 'audience', genres); });
+    });
+    // Независимые общие источники остаются: старшие тоже могут любить анимацию.
     add('movie', 'animation', [16]);
     add('movie', 'live', [10751], null, true);
-    add('movie', 'adventure', younger ? [12, 10751] : [12], null, true);
-    add('movie', 'adventure', younger ? [14, 10751] : [14], null, true);
-    add('tv', 'series', [10762]);
+    add('movie', 'adventure', younger ? [14, 10751] : age === '12' ? [12] : [878], null, true);
+    add('tv', 'series', younger ? [10762] : age === '12' ? [10759] : [10765]);
     add('tv', 'series', [10751], null, true);
     add('tv', 'animation', [16]);
-    add('tv', 'adventure', younger ? [10759, 10751] : [10759], null, true);
-    // Явный пул классики: фиксированная верхняя граница, без yearFloor профиля.
+    // Классика остаётся общей возможностью, а не обязательной долей выдачи.
     add('movie', 'classic', [16], { 'primary_release_date.lte': '2000-12-31', sort_by: 'vote_average.desc' });
     add('movie', 'classic', [10751], { 'primary_release_date.lte': '2000-12-31', sort_by: 'vote_average.desc' }, true);
     add('tv', 'classic', [10751], { 'first_air_date.lte': '2000-12-31', sort_by: 'vote_average.desc' });
-    // Семейные базовые пулы не сужаем взрослыми moodExclude (think исключал семейное).
-    // Отдельная тематическая ветвь; комедийный запрос всегда содержит 35.
     var mg = ans.mood === 'laugh' || ans.mood === 'relax' ? 35 : ans.mood === 'think' ? 18 : null;
-    if (mg) { add('movie', 'mood', [10751, mg]); add('tv', 'mood', [10751, mg]); }
+    if (mg) {
+      var movieMood = younger ? [10751, mg] : age === '12' ? [12, mg] : [mg];
+      var tvMood = younger ? [10751, mg] : age === '12' ? [10759, mg] : [mg];
+      add('movie', 'mood', uniq(movieMood)); add('tv', 'mood', uniq(tvMood));
+    }
     // Персональные источники — только подтверждённые семейные опорные фильмы.
     var f = profile.f || {}, kws = topPositive(f.keyword, TASTE_KW, 0.3).filter(function (v) { return /^[1-9][0-9]*$/.test(v); });
     var ppl = uniq(topPositive(f.director, TASTE_DIR, 0.3).concat(topPositive(f.cast, TASTE_CAST, 0.3))).filter(function (v) { return /^[1-9][0-9]*$/.test(v); });
@@ -2397,7 +2445,8 @@
       FAMILY_POOL_LANES.forEach(function (l) { if (lanes[l]) { q[l].push(it); matched = true; } });
       if (!matched) q.personal.push(it);
     });
-    var cursors = { animation: 0, live: 0, unknown: 0 };
+    // После возрастной ветви обходим остальные источники по кругу, не вытесняя их.
+    var cursors = { animation: 1, live: 1, unknown: 1 };
     function take(f) {
       for (var n = 0; n < FAMILY_POOL_LANES.length; n++) {
         var i = (cursors[f] + n) % FAMILY_POOL_LANES.length, q = queues[f][FAMILY_POOL_LANES[i]];
@@ -2415,16 +2464,30 @@
     }
     return out;
   }
+  function familyCoverage(list, ans) {
+    var out = { allowed: 0, relevant: 0, animation: 0, live: 0, thematic: 0 };
+    list.forEach(function (it) {
+      if (familyAgeDecision(it.c, ans.age).status !== 'ALLOW') return;
+      out.allowed++;
+      var f = familyRelevance(it.c, ans);
+      if (f < 0.65) return;
+      out.relevant++;
+      if (familyAudienceCurrent(it.c) && it.c.familyAudience.tags.length) out.thematic++;
+      var format = familyPoolFormat(it);
+      if (format === 'animation' || format === 'live') out[format]++;
+    });
+    return out;
+  }
   function familyNeedDetails(passed, remaining, offset, ans, want) {
     if (!remaining.length) return false;
     if (offset < 60) return true;
-    // UNKNOWN не считается готовой выдачей: часть не подтвердится через КП.
-    var allowed = passed.filter(function (it) { return familyAgeDecision(it.c, ans.age).status === 'ALLOW'; });
-    if (allowed.length < want) return true;
-    return ['animation', 'live'].some(function (f) {
-      return allowed.filter(function (it) { return familyPoolFormat(it) === f; }).length < 3 &&
-        remaining.some(function (it) { return familyPoolFormat(it) === f; });
-    });
+    var cov = familyCoverage(passed, ans), target = { '0': 0.8, '6': 0.6, '12': 0.35, '16': 0.15 }[ans.age];
+    if (cov.allowed < want || cov.relevant < Math.min(15, want)) return true;
+    // Минимумы только для продолжения поиска, НЕ квоты выдачи. Нет формата —
+    // не расширяем допуск и не догружаем его бесконечно. Общий предел остаётся 150.
+    var a = Math.max(3, Math.round(15 * target)), l = Math.max(3, Math.round(15 * (1 - target)));
+    return (cov.animation < a && remaining.some(function (it) { return familyPoolFormat(it) === 'animation'; })) ||
+      (cov.live < l && remaining.some(function (it) { return familyPoolFormat(it) === 'live'; }));
   }
 
   function gatherPool(profile, events, ans, cb, alive) {
@@ -3157,17 +3220,52 @@
     return m;
   }
 
+  // E.5: релевантность аудитории отдельно от строгого возрастного допуска.
+  // Значения — стартовые эвристики; маркировка не равна целевой аудитории.
   function familyRelevance(c, ans) {
-    var g = c.genres || [], age = Number(ans.age), raw = c.rawGenres || [];
-    var family = g.indexOf(10751) >= 0, anim = isAnimated(c), child = raw.indexOf(10762) >= 0;
-    var adventure = g.indexOf(12) >= 0 || g.indexOf(14) >= 0, comedy = g.indexOf(35) >= 0;
-    var f = 0.25;
-    if (family) f = 0.85;
-    if (child) f = Math.max(f, age < 12 ? 0.9 : 0.55);
-    if (anim) f = Math.max(f, age < 12 ? 0.7 : 0.55);
-    if (adventure) f = Math.max(f, age < 6 && !family ? 0.4 : 0.65);
-    if (comedy) f = Math.max(f, 0.55);
-    // Это жанровая релевантность, не доказательство возрастной пригодности.
+    var g = c.genres || [], raw = c.rawGenres || [], age = Number(ans.age);
+    var tags = familyAudienceCurrent(c) ? c.familyAudience.tags : [];
+    function has(x) { return g.indexOf(x) >= 0; }
+    function tag(x) { return tags.indexOf(x) >= 0; }
+    var family = has(10751), anim = isAnimated(c), child = raw.indexOf(10762) >= 0 || has(10762);
+    var adventure = has(12) || has(14), comedy = has(35), complex = has(878) || has(18) || has(9648) || has(36);
+    var f;
+    if (age === 0) {
+      f = family ? 0.75 : anim ? 0.48 : 0.06;
+      if (family && anim) f = 0.9;
+      if (child) f = Math.max(f, 0.93);
+      if (tag('preschool')) f = 1;
+      else if (tag('child')) f = Math.max(f, 0.83);
+      if (tag('family') && (family || anim)) f = Math.max(f, 0.86);
+      if (tag('youth') || tag('older') || tag('grown')) f = Math.min(f, 0.12);
+    } else if (age === 6) {
+      f = family ? 0.8 : anim ? 0.55 : 0.12;
+      if (family && (adventure || anim)) f = 0.94;
+      if (child) f = Math.max(f, 0.82);
+      if (tag('child')) f = Math.max(f, 0.97);
+      if (tag('family') && (family || adventure || anim)) f = Math.max(f, 0.9);
+      if (tag('preschool')) f = Math.min(f, 0.52);
+      if (tag('older') || tag('grown')) f = Math.min(f, 0.18);
+      else if (tag('youth')) f = Math.min(f, 0.5);
+    } else if (age === 12) {
+      f = adventure ? 0.78 : complex ? 0.6 : comedy ? 0.48 : family ? 0.52 : anim ? 0.4 : 0.22;
+      if (family && adventure) f = 0.92;
+      if (anim && (adventure || complex)) f = Math.max(f, 0.82);
+      if (tag('youth')) f = 0.98;
+      else if (tag('older')) f = Math.min(f, 0.62);
+      else if (tag('child') && !adventure) f = Math.min(f, 0.45);
+      if (tag('preschool')) f = Math.min(f, 0.12);
+      else if (child && !tag('youth')) f = Math.min(f, 0.4);
+      if (tag('grown') && !tag('youth')) f = Math.min(f, 0.45);
+    } else if (age === 16) {
+      f = complex ? 0.88 : adventure ? 0.7 : comedy ? 0.68 : family ? 0.42 : anim ? 0.32 : 0.3;
+      if (tag('older')) f = 0.99;
+      else if (tag('youth')) f = 0.86;
+      if (tag('grown') && !tag('youth') && !tag('older')) f = Math.min(f, 0.6);
+      if (tag('child') && !tag('youth') && !tag('older')) f = Math.min(f, adventure ? 0.55 : 0.25);
+      if (tag('preschool')) f = Math.min(f, 0.06);
+      else if (child && !tag('youth') && !tag('older')) f = Math.min(f, 0.25);
+    } else return 0;
     return clamp(f, 0, 1);
   }
 
@@ -3183,6 +3281,13 @@
     if (ans.mood === 'laugh' && p.m >= 0.65) {
       if (c.genres.indexOf(35) >= 0) return 'Комедия — чтобы посмеяться';
       if (mv(c, 'humor') >= 7) return 'Высокая оценка юмора CUB';
+    }
+    var tags = familyAudienceCurrent(c) ? c.familyAudience.tags : [];
+    if (p.f >= 0.8) {
+      if (ans.age === '0' && tags.indexOf('preschool') >= 0) return 'Дошкольная тематика TMDB';
+      if (ans.age === '6' && tags.indexOf('child') >= 0) return 'Детская тематика TMDB';
+      if ((ans.age === '12' || ans.age === '16') && tags.indexOf('youth') >= 0) return 'Подростковая тематика TMDB';
+      if (ans.age === '16' && tags.indexOf('older') >= 0) return 'Молодёжная тематика TMDB';
     }
     if (c.genres.indexOf(10751) >= 0) return 'Семейный жанр';
     if ((c.rawGenres || []).indexOf(10762) >= 0) return 'Детский жанр TMDB';
@@ -3227,7 +3332,9 @@
     shown.forEach(function (x) { if (isAnimated(x.c)) a++; });
     // Мягкая коррекция только близких кандидатов; без жёстких квот и без обязательного заполнения формата.
     var deficit = clamp(target * (n + 1) - a, 0, 1);
-    return 0.06 * (isAnimated(it.c) ? deficit : 1 - deficit);
+    // Бонус формата только среди достаточно релевантных карточек. Слабый
+    // кандидат не вытесняет тематически подходящий ради процента анимации.
+    return 0.09 * (isAnimated(it.c) ? deficit : 1 - deficit) * familyRelevance(it.c, ans);
   }
 
   function scoreAll(items, profile, ans) {
@@ -3491,7 +3598,10 @@
 
   function nextPage(state, n) {
     if (state.ans && state.ans.company === 'kids') state.rest = finalFamilyList(state.rest, state.ans, state.profile);
-    var lambda = 0.7;
+    var family = state.ans && state.ans.company === 'kids';
+    // Семья: меньше штрафуем тематическое сходство, иначе случайный слабый
+    // формат вытесняет подходящую аудитории карточку. Взрослый MMR прежний.
+    var lambda = family ? 0.82 : 0.7;
     var out = [];
     while (out.length < n && state.rest.length) {
       var bestI = -1, bestV = -Infinity;
@@ -3503,7 +3613,13 @@
           if (s > maxSim) maxSim = s;
         }
         var v = lambda * it.jscore - (1 - lambda) * maxSim;
-        if (state.ans && state.ans.company === 'kids') v += familyFormatBonus(it, state.shown, state.ans, state.profile);
+        if (family) {
+          v += familyFormatBonus(it, state.shown, state.ans, state.profile);
+          // Мягко понижаем слабую возрастную релевантность при выборе страницы,
+          // не меняя формулу пяти факторов и не исключая карточку из пула.
+          var f = familyRelevance(it.c, state.ans);
+          v -= (Number(state.ans.age) < 12 ? 0.12 : 0.08) * clamp((0.55 - f) / 0.55, 0, 1);
+        }
         if (v > bestV) { bestV = v; bestI = i; }
       }
       var picked = state.rest.splice(bestI, 1)[0];
@@ -3736,6 +3852,7 @@
         var passed = [];
         var offset = 0;
         var detailsCut = false;   // медленная сеть: остановились раньше, кандидатов хватало
+        var familyDetailCoverage = null;
 
         var nextBatch = function () {
           if (!alive()) return;
@@ -3761,6 +3878,7 @@
         // Отменённый подбор не тратит квоту КП и слоты CUB: guard не вызывает шаг, если подбор уже не живой
         var afterDetails = guard(function () {
           mark('details');
+          if (ctx) familyDetailCoverage = familyCoverage(passed, ans);
           scoreAll(passed, profile, ans);
           stage('Уточняю настроение и рейтинги');
           // Шкалы CUB и оценки КП — одновременно: ждём не дольше самого долгого из двух (~5 с)
@@ -3770,7 +3888,12 @@
           var cubDone = function (x) { if (x) cubStat = x; both(); };
           if (ans.company === 'kids') attachFamilyCubMeta(passed, cubDone, alive);
           else attachCubMeta(passed, cubDone);
-          attachRatings(passed, both, kpBudget);
+          if (ctx) {
+            var quota = kpQuota();
+            kpBudget.cap = quota.n + kpRunBudget();
+            kpBudget.alive = function () { var q = kpQuota(); return alive() && q.day === quota.day && q.key === quota.key; };
+            both(); // семья: сначала возраст, рейтинги только после окончательного допуска и франшиз
+          } else attachRatings(passed, both, kpBudget);
         }, 'afterDetails');
 
         var afterExtras = guard(function () {
@@ -3795,48 +3918,62 @@
             var top = list.slice(0, offset);
             var wkey = scoreAll(finalList, profile, ans);
             jitter(finalList, ans, ctx);
-            var shadow = null;
-            try { shadow = shadowPick(finalList, ans, wkey); } catch (eS) { log('shadow error', eS); }
-            var kpReq = Math.max(0, kpQuota().n - kpBefore);
+            var publish = function () {
+              if (ctx) {
+                finalList = finalFamilyList(finalList, ans, profile, stats);
+                scoreAll(finalList, profile, ans);
+                jitter(finalList, ans, ctx);
+              }
+              var shadow = null;
+              try { shadow = shadowPick(finalList, ans, wkey); } catch (eS) { log('shadow error', eS); }
+              var kpReq = Math.max(0, kpQuota().n - kpBefore);
 
-            log('events', events.length, 'profile.n', profile.n, 'pool', Object.keys(pool).length - 1,
-              'prefiltered', list.length, 'final', finalList.length, 'ms', now() - started);
+              log('events', events.length, 'profile.n', profile.n, 'pool', Object.keys(pool).length - 1,
+                'prefiltered', list.length, 'final', finalList.length, 'ms', now() - started);
 
-            // Пусто, а запросы к TMDB в основном падали — это не «ничего не нашлось», а нет связи
-            var dOk = Net.oks - net0.ok, dFail = Net.netFails - net0.fail;
-            if (!finalList.length && dFail > 0 && dFail >= dOk) return fail('net');
-            if (finished) return;
+              // Пусто, а запросы к TMDB в основном падали — это не «ничего не нашлось», а нет связи
+              var dOk = Net.oks - net0.ok, dFail = Net.netFails - net0.fail;
+              if (!finalList.length && dFail > 0 && dFail >= dOk) return fail('net');
+              if (finished) return;
 
-            var st = {
-              ans: ans, owner: owner, familyCtx: ctx, rest: finalList, shown: [], page: [],
-              profile: profile, wkey: wkey, cold: ctx ? !(profile.familyTaste && profile.familyTaste.confidence >= 1) : !(profile.pos >= 5)
+              var st = {
+                ans: ans, owner: owner, familyCtx: ctx, rest: finalList, shown: [], page: [],
+                profile: profile, wkey: wkey, cold: ctx ? !(profile.familyTaste && profile.familyTaste.confidence >= 1) : !(profile.pos >= 5)
+              };
+              st.journal = Journal.begin(ans, {
+                wkey: wkey, ms: now() - started, tm: tm, moods: cubStat.got > 0, cub: [cubStat.got, cubStat.asked],
+                kp: { req: kpReq, off: kpOffline(), rated: finalList.filter(function (x) { return x.rt; }).length,
+                  familyAgeReq: ctx ? kpBudget.ageReq : undefined, familyRatingReq: ctx ? kpBudget.ratingReq : undefined,
+                  familyKpRated: ctx ? finalList.filter(function (x) { return x.kp > 0; }).length : undefined },
+                counts: { events: events.length, profile: profile.n, pool: Object.keys(pool).length - 1, prefiltered: list.length, detailed: top.length, final: finalList.length },
+                sources: pool.__src,
+                dropped: stats,
+                profile: profileSummary(profile),
+                familyRanking: ctx ? { weights: familyWeights(profile), confidence: profile.familyTaste.confidence,
+                  animationTarget: familyAnimationTarget(ans, profile), age: ans.age,
+                  relevanceVersion: 1, detailsCoverage: familyDetailCoverage, coverage: familyCoverage(finalList, ans) } : undefined,
+                top: finalList.slice().sort(function (a, b) { return b.score - a.score; }).slice(0, 12).map(journalItem),
+                shadow: shadow,
+                repeats: finalList.filter(function (x) { return x.rp < 1; }).length,
+                ignored: finalList.filter(function (x) { return x.ig < 1; }).length || undefined,
+                known: finalList.filter(function (x) { return x.kn < 1; }).length || undefined,
+                franchises: frLog && frLog.length ? frLog.slice(0, 30) : undefined,
+                detailsCut: detailsCut || undefined,
+                // Карточки списков Lampa с датой не строкой (поправлены) и пойманные за этот запуск ошибки
+                dateFixes: (cardDateFixes - fixes0) || undefined,
+                errors: sessionErrors()
+              });
+              finished = true;
+              // Экран результатов — уже не конвейер: его сбой показываем экраном ошибки отдельно
+              if (h.done) {
+                try { h.done(st); }
+                catch (eD) { noteError('run:render', eD); if (h.error) { try { h.error('error'); } catch (x) {} } }
+              }
             };
-            st.journal = Journal.begin(ans, {
-              wkey: wkey, ms: now() - started, tm: tm, moods: cubStat.got > 0, cub: [cubStat.got, cubStat.asked],
-              kp: { req: kpReq, off: kpOffline(), rated: finalList.filter(function (x) { return x.rt; }).length },
-              counts: { events: events.length, profile: profile.n, pool: Object.keys(pool).length - 1, prefiltered: list.length, detailed: top.length, final: finalList.length },
-              sources: pool.__src,
-              dropped: stats,
-              profile: profileSummary(profile),
-              familyRanking: ctx ? { weights: familyWeights(profile), confidence: profile.familyTaste.confidence,
-                animationTarget: familyAnimationTarget(ans, profile), age: ans.age } : undefined,
-              top: finalList.slice().sort(function (a, b) { return b.score - a.score; }).slice(0, 12).map(journalItem),
-              shadow: shadow,
-              repeats: finalList.filter(function (x) { return x.rp < 1; }).length,
-              ignored: finalList.filter(function (x) { return x.ig < 1; }).length || undefined,
-              known: finalList.filter(function (x) { return x.kn < 1; }).length || undefined,
-              franchises: frLog && frLog.length ? frLog.slice(0, 30) : undefined,
-              detailsCut: detailsCut || undefined,
-              // Карточки списков Lampa с датой не строкой (поправлены) и пойманные за этот запуск ошибки
-              dateFixes: (cardDateFixes - fixes0) || undefined,
-              errors: sessionErrors()
-            });
-            finished = true;
-            // Экран результатов — уже не конвейер: его сбой показываем экраном ошибки отдельно
-            if (h.done) {
-              try { h.done(st); }
-              catch (eD) { noteError('run:render', eD); if (h.error) { try { h.error('error'); } catch (x) {} } }
-            }
+            if (ctx) {
+              stage('Уточняю оценки семейных рекомендаций');
+              attachFamilyFinalRatings(finalList, ans, profile, kpBudget, guard(publish, 'publish'), ctx);
+            } else publish();
           }, 'final'), kpBudget, alive, ctx);
         }, 'finishPick');
 
@@ -3883,7 +4020,10 @@
       src: it.src || null,
       familyPools: it.familyLanes ? Object.keys(it.familyLanes) : undefined,
       familyLocalization: it.familyAdmission && c.familyLocalization ? c.familyLocalization.source : undefined,
-      familyScore: p.familyWeights ? { weights: p.familyWeights, quality: round3(p.q), taste: round3(p.a), mood: round3(p.m), relevance: round3(p.f), adult: round3(p.adult) } : undefined,
+      familyKpMiss: it.familyAdmission && !it.kp ? (it.familyKpMiss || 'not_requested') : undefined,
+      familyRatingSource: it.familyAdmission && it.kp ? (it.familyRatingSource || 'shared_cache') : undefined,
+      familyScore: p.familyWeights ? { weights: p.familyWeights, quality: round3(p.q), taste: round3(p.a), mood: round3(p.m), relevance: round3(p.f), adult: round3(p.adult),
+        audienceTags: familyAudienceCurrent(c) ? c.familyAudience.tags.slice() : undefined } : undefined,
       coll: c.coll || null,
       anim: isAnimated(c),
       cert: it.familyAdmission ? it.familyAdmission.evidence.map(function (e) { return e.source + ':' + e.label; }).join(' ') : (c.cert || typeof c.kpAge === 'number') ? [c.cert && c.cert.ru ? 'RU:' + c.cert.ru : '', c.cert && c.cert.us ? 'US:' + c.cert.us : '',
@@ -3990,6 +4130,11 @@
           entry.shown[i].kp = it.kp || null; entry.shown[i].imdb = it.imdbR || null;
           entry.shown[i].kpMiss = it.kp || it.imdbR ? undefined : (it.kpMiss || entry.shown[i].kpMiss);
           entry.shown[i].kpProbe = it.kp || it.imdbR ? undefined : (it.kpProbe || entry.shown[i].kpProbe);
+          if (it.familyAdmission) {
+            entry.shown[i].familyKpMiss = it.kp ? undefined : (it.familyKpMiss || 'not_requested');
+            entry.shown[i].familyRatingSource = it.kp ? (it.familyRatingSource || 'shared_cache') : undefined;
+            entry.shown[i].rsrc = it.rt ? it.rt.src : null;
+          }
         }
       }
       this.saveEntry(entry);
@@ -4741,49 +4886,104 @@
     var cert = c && c.familyCert;
     return !!(cert && isArray(cert.ru) && cert.ru.some(function (v) { return familyRuAge(v) !== null; }));
   }
+  // Только семейные данные; не записываем их в общий kpmap/kp_rating (они участвуют во взрослом скоринге).
+  function familyRatingKey(c) { return 'fkr1:' + c.type + ':' + c.id + ':' + c.imdb; }
+  function familyRatingNumber(x) {
+    if (typeof x !== 'number' && typeof x !== 'string') return 0;
+    var v = Number(x); return isFinite(v) && v > 0 && v <= 10 ? v : 0;
+  }
+  function familyRatingRecord(c, id, j) {
+    if (!c || !j || !familyImdb(c.imdb) || j.imdbId !== c.imdb || !familyKpType(c.type, j.type) ||
+        typeof id !== 'number' || id <= 0 || Math.floor(id) !== id || j.kinopoiskId !== id) return null;
+    return { v: 1, type: c.type, tmdbId: c.id, imdbId: c.imdb, kpId: id, kpType: j.type,
+      kp: familyRatingNumber(j.ratingKinopoisk), imdb: familyRatingNumber(j.ratingImdb), t: now() };
+  }
+  function familyRatingValid(c, r) {
+    return !!(c && r && r.v === 1 && r.type === c.type && r.tmdbId === c.id && familyImdb(c.imdb) &&
+      r.imdbId === c.imdb && familyKpType(c.type, r.kpType) && typeof r.kpId === 'number' && r.kpId > 0 && Math.floor(r.kpId) === r.kpId &&
+      typeof r.kp === 'number' && (r.kp === 0 || familyRatingNumber(r.kp) === r.kp) &&
+      typeof r.imdb === 'number' && (r.imdb === 0 || familyRatingNumber(r.imdb) === r.imdb) &&
+      typeof r.t === 'number' && r.t <= now() && now() - r.t < (r.kp ? KP_RATE_TTL : KP_MISS_TTL));
+  }
+  function familyUseRatings(it, rec, src) {
+    if (!it || !it.c || !rec) return;
+    var old = it.rt || {}, kp = familyRatingNumber(rec.kp), imdb = familyRatingNumber(rec.imdb);
+    if (!kp && !imdb) return;
+    var k = kp || familyRatingNumber(old.kp) || familyRatingNumber(it.kp), im = imdb || familyRatingNumber(old.imdb) || familyRatingNumber(it.imdbR);
+    if (k || im) {
+      it.rt = { kp: k, imdb: im, src: src === 'net' ? 'net' : 'cache' };
+      it.kp = k; it.imdbR = im;
+      if (kp) it.familyRatingSource = src;
+      if (k) it.kpMiss = null;
+    }
+  }
+  function familyApplyKpReply(it, cert, ratings) {
+    var c = it.c;
+    if (familyKpCertValid(c, cert)) {
+      var old = [c.familyKpCert, c.familyKpCachedCert].filter(function (x) { return familyKpCertValid(c, x); });
+      old.sort(function (a,b) { return familyKpSeverity(b) - familyKpSeverity(a); });
+      if (old.length) c.familyKpCachedCert = old[0];
+      c.familyKpCert = cert;
+      if (!old.length || familyKpSeverity(cert) >= familyKpSeverity(old[0])) Cache.set(familyKpKey(c), cert);
+    }
+    if (familyRatingValid(c, ratings)) {
+      Cache.set(familyRatingKey(c), ratings);
+      it.familyRatingKnown = true;
+      familyUseRatings(it, ratings, 'net');
+    }
+  }
   function familyKpLookup(it, cb, ctx) {
     var c = it.c;
-    if (!familyImdb(c.imdb) || !kpCan(ctx)) return cb(null);
-    var done = function (rec) { cb(ctx.done ? null : rec); };
+    function done(cert, rec, why) {
+      if (ctx.done || (ctx.alive && !ctx.alive())) return cb(null, null, 'deadline');
+      cb(cert, rec, why);
+    }
+    if (!familyImdb(c.imdb)) return done(null, null, 'no_imdb_id');
+    if (!kpCan(ctx)) return done(null, null, kpWhyNot(ctx) || 'deadline');
+    function failed() { return kpFail(function (_, why) { done(null, null, kpWhyNot(ctx) || why); }); }
     function byId(id, fallback) {
-      if (!kpCan(ctx)) return done(null);
+      if (!kpCan(ctx)) return done(null, null, kpWhyNot(ctx) || 'deadline');
       KpNet.get(KP_API + 'api/v2.2/films/' + id, function (j) {
-        if (ctx.done) return done(null);
-        var rec = familyKpEvidence(c, id, j);
-        // Не повторяем запрос без возраста к достоверно совпавшей карточке; при неверном старом id — поиск IMDb.
-        if (rec || (j && j.imdbId === c.imdb && j.kinopoiskId === id && familyKpType(c.type, j.type))) return done(rec);
+        if (ctx.done || (ctx.alive && !ctx.alive())) return done(null, null, 'deadline');
+        var r = familyRatingRecord(c, id, j);
+        if (r) return done(familyKpEvidence(c, id, j), r, r.kp ? null : 'no_rating');
         if (fallback) return search();
-        done(null);
-      }, kpFail(function () { done(null); }), kpHeaders(), ctx);
+        done(null, null, 'identity_mismatch');
+      }, function (status) {
+        if (fallback && status === 404 && kpCan(ctx)) return search();
+        failed()(status);
+      }, kpHeaders(), ctx);
     }
     function search() {
-      if (!kpCan(ctx)) return done(null);
+      if (!kpCan(ctx)) return done(null, null, kpWhyNot(ctx) || 'deadline');
       KpNet.get(KP_API + 'api/v2.2/films?imdbId=' + encodeURIComponent(c.imdb), function (j) {
-        if (ctx.done) return done(null);
+        if (ctx.done || (ctx.alive && !ctx.alive())) return done(null, null, 'deadline');
         var rows = j && j.items, ids = [];
-        if (!isArray(rows)) return done(null);
-        // Дубли с разными КП id неоднозначны: не угадываем по рейтингу.
+        if (!isArray(rows)) return done(null, null, 'invalid_response');
         rows.forEach(function (r) {
           if (r && familyKpType(c.type, r.type) && typeof r.kinopoiskId === 'number' && r.kinopoiskId > 0 && Math.floor(r.kinopoiskId) === r.kinopoiskId && ids.indexOf(r.kinopoiskId) === -1) ids.push(r.kinopoiskId);
         });
-        if (ids.length !== 1 || (typeof j.total === 'number' && j.total > rows.length) || (typeof j.totalPages === 'number' && j.totalPages > 1)) return done(null);
+        if ((typeof j.total === 'number' && j.total > rows.length) || (typeof j.totalPages === 'number' && j.totalPages > 1) || ids.length > 1) return done(null, null, 'ambiguous_identity');
+        if (!ids.length) return done(null, null, 'not_found');
         byId(ids[0], false);
-      }, kpFail(function () { done(null); }), kpHeaders(), ctx);
+      }, failed(), kpHeaders(), ctx);
     }
-    // Старое сопоставление — только подсказка id, никогда не подтверждение возраста.
     var m = Durable.get('kpmap', {})[it.k];
-    var id = m && Number(m.id);
+    var hint = [c.familyKpCert, c.familyKpCachedCert].filter(function (x) { return familyKpCertValid(c, x); })[0];
+    var id = hint ? hint.kpId : m && Number(m.id);
     if (id > 0 && Math.floor(id) === id) byId(id, true); else search();
   }
 
   function attachKidsAge(list, cb, budget, ans) {
-    var fired = false, ctx = kpContext(), timer;
+    var fired = false, ctx = kpContext(), timer, before = kpQuota().n;
     // Без установленного общего потолка не начинаем новый бюджет.
     ctx.cap = budget && typeof budget.cap === 'number' ? Math.min(ctx.cap, budget.cap) : kpQuota().n;
     ctx.family = true; ctx.alive = budget && budget.alive;
     function finish() {
       if (fired) return;
-      fired = true; ctx.done = true; clearTimeout(timer); KpNet.dropCtx(ctx); cb();
+      fired = true; ctx.done = true; clearTimeout(timer); KpNet.dropCtx(ctx);
+      if (budget) budget.ageReq = (budget.ageReq || 0) + Math.max(0, kpQuota().n - before);
+      cb();
     }
     var all = list.filter(function (it) { return it && it.c; });
     var left = all.length;
@@ -4795,7 +4995,11 @@
         var c = it.c;
         return c.familyKpChecked && !familyKpCertValid(c, c.familyKpCert) && !familyKpCertValid(c, c.familyKpCachedCert) &&
           !familyHasRu(c) && familyImdb(c.imdb) && familyAgeDecision(c, ans && ans.age).status !== 'DENY';
-      }).sort(function (a,b) { return (b.score || 0) - (a.score || 0); }).slice(0, KIDS_AGE_N);
+      }).sort(function (a,b) {
+        var au = familyAgeDecision(a.c, ans && ans.age).status === 'UNKNOWN' ? 1 : 0;
+        var bu = familyAgeDecision(b.c, ans && ans.age).status === 'UNKNOWN' ? 1 : 0;
+        return bu - au || (b.score || 0) - (a.score || 0);
+      }).slice(0, KIDS_AGE_N);
       var idx = 0, running = 0;
       function next() {
         if (fired || ctx.done) return;
@@ -4803,10 +5007,11 @@
         while (running < 3 && idx < todo.length && kpCan(ctx)) {
           (function (it) {
             running++;
-            familyKpLookup(it, function (rec) {
-              if (!fired && !ctx.done && (!ctx.alive || ctx.alive()) && familyKpCertValid(it.c, rec)) {
-                it.c.familyKpCert = rec;
-                Cache.set(familyKpKey(it.c), rec);
+            it.familyKpAttempted = true; it.familyKpMiss = 'deadline';
+            familyKpLookup(it, function (rec, rating, why) {
+              if (!fired && !ctx.done && (!ctx.alive || ctx.alive())) {
+                familyApplyKpReply(it, rec, rating);
+                it.familyKpMiss = why || null;
               }
               running--; next();
             }, ctx);
@@ -4829,6 +5034,64 @@
         if (--left === 0) ready();
       }
       if (familyImdb(c.imdb)) Cache.get(familyKpKey(c), FAMILY_KP_TTL, read); else read(null);
+    });
+  }
+
+  function attachFamilyFinalRatings(list, ans, profile, budget, cb, familyCtx) {
+    var ctx = kpContext(), before = kpQuota().n, fired = false, timer, todo = [], idx = 0, running = 0;
+    ctx.cap = budget && typeof budget.cap === 'number' ? Math.min(ctx.cap, budget.cap) : before;
+    ctx.family = true; ctx.alive = budget && budget.alive;
+    function live() { return !fired && !ctx.done && (!ctx.alive || ctx.alive()); }
+    function finish(why) {
+      if (fired) return;
+      why = why || kpWhyNot(ctx) || 'not_requested';
+      fired = true; ctx.done = true; clearTimeout(timer); KpNet.dropCtx(ctx);
+      list.forEach(function (it) {
+        if (it.kp > 0) { it.familyKpMiss = null; return; }
+        if (!it.familyKpMiss) it.familyKpMiss = !familyImdb(it.c.imdb) ? 'no_imdb_id' : (why || kpWhyNot(ctx) || 'not_requested');
+        if (!it.imdbR) it.kpMiss = it.familyKpMiss;
+      });
+      if (budget) budget.ratingReq = Math.max(0, kpQuota().n - before);
+      cb();
+    }
+    if (!list.length) return finish();
+    timer = setTimeout(function () { finish('deadline'); }, KP_DEADLINE);
+    function next() {
+      if (!live()) return finish('deadline');
+      if ((idx >= todo.length || !kpCan(ctx)) && !running) return finish(kpWhyNot(ctx) || 'not_requested');
+      while (running < 3 && idx < todo.length && kpCan(ctx)) {
+        (function (it) {
+          running++; it.familyKpAttempted = true; it.familyKpMiss = 'deadline';
+          familyKpLookup(it, function (cert, rating, why) {
+            if (live()) { familyApplyKpReply(it, cert, rating); it.familyKpMiss = why || null; }
+            running--; next();
+          }, ctx);
+        })(todo[idx++]);
+      }
+    }
+    function ready() {
+      if (!live()) return finish('deadline');
+      // Реальный алгоритм выдачи (разнообразие), на копии состояния; после уточнения рейтингов будет пересчёт.
+      scoreAll(list, profile, ans); jitter(list, ans, familyCtx || familyContext(ans));
+      var copy = { ans: ans, profile: profile, rest: list.slice(), shown: [] };
+      todo = nextPage(copy, copy.rest.length).filter(function (it) {
+        return !(it.kp > 0) && !it.familyKpAttempted && !it.familyRatingKnown && familyImdb(it.c.imdb);
+      });
+      next();
+    }
+    var left = list.length;
+    list.forEach(function (it) {
+      var c = it.c;
+      function read(r) {
+        if (!live()) return;
+        if (familyRatingValid(c, r)) {
+          it.familyRatingKnown = true;
+          familyUseRatings(it, r, 'family_cache');
+          if (!(it.kp > 0)) it.familyKpMiss = 'cached_no_rating';
+        }
+        if (--left === 0) ready();
+      }
+      if (familyImdb(c.imdb) && !it.familyRatingKnown) Cache.get(familyRatingKey(c), KP_RATE_TTL, read); else read(null);
     });
   }
 
@@ -6079,7 +6342,9 @@
       var page = ratingState.page.slice();
       for (var i = 0; i < page.length; i++) {
         (function (it) {
-          if (it.ratingsTried) return;
+          var family = ratingState.ans.company === 'kids';
+          if (it.ratingsTried && !family) return;
+          if (family && it.kp > 0 && it.imdbR > 0) return;
           it.ratingsTried = true;
           // Встроенный ключ маленький: плагин тратит его на финалистов, плашки дальше — только из кеша
           var getR = (kpUsingBuiltin() || state.ans.company === 'kids') ? function (x, cb) {
@@ -6094,9 +6359,14 @@
               if (why && !it.kp && !it.imdbR && !(why === 'cached_miss' && it.kpMiss)) { it.kpMiss = why; Journal.rating(state.journal, it); }
               return;
             }
+            if (family) {
+              // Только чтение внешнего кеша; уже подтверждённая оценка имеет приоритет.
+              familyUseRatings(it, { kp: it.kp ? 0 : r.kp, imdb: it.imdbR ? 0 : r.imdb }, 'shared_cache');
+              if (it.kp > 0) it.familyKpMiss = null;
+            }
             it.kpMiss = null;
-            it.kp = r.kp || it.kp || 0;
-            it.imdbR = r.imdb || it.imdbR || 0;
+            it.kp = family ? (it.kp || 0) : (r.kp || it.kp || 0);
+            it.imdbR = family ? (it.imdbR || 0) : (r.imdb || it.imdbR || 0);
             Journal.rating(state.journal, it);
             if (view !== 'results') return;
             var idx = state.page.indexOf(it);
@@ -6361,6 +6631,7 @@
         back: safeUi(function () { self.back(); }, 'back')
       });
       Lampa.Controller.toggle('content');
+      if (view === 'results' && state && state.familyCtx && familyContextLive(state.familyCtx)) loadRatings();
       fitSafe();
       setTimeout(fitSafe, 60);
     };
