@@ -1363,22 +1363,97 @@
     return !!(c && c.type === type && c.id === id && typeof id === 'number' && id > 0 && Math.floor(id) === id && c.card && c.card.id === id &&
       f && f.v === FAMILY_CERT_VERSION && f.type === type && f.complete === true && isArray(f.ru) && isArray(f.us));
   }
+  // E.3: доказательство русской локализации метаданных, не наличия аудиодорожки.
+  // Только семейные детали. Взрослый compact()/det2 и настройки языка не меняем.
+  var FAMILY_LOCALIZATION_VERSION = 1;
+  function familyLocalText(value) {
+    return typeof value === 'string' ? value.replace(/^\s+|\s+$/g, '') : '';
+  }
+  function familyLocalCyrillic(value) { return /[А-Яа-яЁё]/.test(value); }
+  function familyLocalRuText(value) {
+    var ru = (value.match(/[А-Яа-яЁё]/g) || []).length;
+    var lat = (value.match(/[A-Za-z]/g) || []).length;
+    return ru >= 3 && ru >= lat;
+  }
+  function familyLocalTitle(value) {
+    // Цифры/латинский суффикс не превращают японское оригинальное название в русский перевод.
+    return /[A-Za-zА-Яа-яЁё0-9]/.test(value) &&
+      (familyLocalCyrillic(value) || !/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(value));
+  }
+  function familyLocalizationOf(type, d, requestedLang) {
+    var title = familyLocalText(type === 'movie' ? d.title : d.name);
+    var original = familyLocalText(type === 'movie' ? d.original_title : d.original_name);
+    var overview = familyLocalText(d.overview);
+    var result = { v: FAMILY_LOCALIZATION_VERSION, source: 'unconfirmed' };
+    function accept(source, name, text) {
+      return { v: FAMILY_LOCALIZATION_VERSION, source: source, title: name, overview: text };
+    }
+    // Русский оригинал сам по себе подтверждает язык произведения.
+    if (d.original_language === 'ru' && original && familyLocalTitle(original))
+      return accept('original_ru', original, familyLocalRuText(overview) ? overview : '');
+    // Явная запись ru позволяет сохранить официальное название латиницей (или цифрами).
+    var rows = d.translations && d.translations.translations;
+    var best = null;
+    if (isArray(rows)) for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      if (!row || row.iso_639_1 !== 'ru' || !row.data) continue;
+      var name = familyLocalText(type === 'movie' ? row.data.title : row.data.name);
+      var text = familyLocalText(row.data.overview);
+      if (!familyLocalTitle(name) || !familyLocalRuText(text)) continue;
+      // Предпочитаем RU среди нескольких русскоязычных регионов.
+      if (!best || row.iso_3166_1 === 'RU') best = accept('translation_ru', name, text);
+      if (row.iso_3166_1 === 'RU') break;
+    }
+    if (best) return best;
+    // Запрошенная русская карточка с русским названием И описанием.
+    // Один язык запроса, один перевод описания или одно наличие кириллицы недостаточны.
+    if (/^ru(?:[-_]RU)?$/i.test(requestedLang || '') && familyLocalCyrillic(title) && familyLocalTitle(title) && familyLocalRuText(overview))
+      return accept('response_ru', title, overview);
+    return result;
+  }
+  function familyLocalizationCurrent(c) {
+    var l = c && c.familyLocalization;
+    if (!l || l.v !== FAMILY_LOCALIZATION_VERSION) return false;
+    if (l.source === 'unconfirmed') return true;
+    if (['original_ru', 'translation_ru', 'response_ru'].indexOf(l.source) < 0 || !c.card || !familyLocalTitle(familyLocalText(c.title))) return false;
+    if (c.title !== (c.type === 'movie' ? c.card.title : c.card.name)) return false;
+    if (l.source === 'original_ru') return c.lang === 'ru' && c.title === familyLocalText(c.original);
+    return familyLocalRuText(familyLocalText(c.card.overview)) &&
+      (l.source !== 'response_ru' || familyLocalCyrillic(c.title));
+  }
+  function familyLocalizationReason(c) {
+    return familyLocalizationCurrent(c) && c.familyLocalization.source !== 'unconfirmed' ? '' : 'kids_localization';
+  }
+  function familyApplyLocalization(c, d, requestedLang) {
+    var loc = familyLocalizationOf(c.type, d, requestedLang);
+    // Сохраняем компактный источник доказательства, не весь ответ translations.
+    c.familyLocalization = { v: loc.v, source: loc.source, checkedAt: now() };
+    if (loc.source !== 'unconfirmed') {
+      c.title = loc.title;
+      if (c.type === 'movie') c.card.title = loc.title; else c.card.name = loc.title;
+      c.card.overview = loc.overview;
+    }
+    return c;
+  }
   function familyDetailsCopy(c) {
     var copy = extend({}, c);
     // Кеш хранит объект в памяти по ссылке. Не смешиваем возрастные доказательства сеансов.
     delete copy.familyKpCert; delete copy.familyKpCachedCert; delete copy.familyKpChecked; delete copy.familyCubChecked;
+    if (c.card) copy.card = extend({}, c.card);
+    if (c.familyLocalization) copy.familyLocalization = extend({}, c.familyLocalization);
     return copy;
   }
   function familyDetails(type, id, cb, alive) {
-    var ck = 'fdet1:' + tmdbLang() + ':' + type + ':' + id;
-    var old = 'det2:' + tmdbLang() + ':' + type + ':' + id;
+    var lang = tmdbLang();
+    var ck = 'fdet1:' + lang + ':' + type + ':' + id;
+    var old = 'det2:' + lang + ':' + type + ':' + id;
     Cache.get(ck, 30 * DAY, function (hit, why) {
       if (alive && !alive()) return;
       if (why === 'timeout') return cb(null);
       Cache.get(old, 30 * DAY, function (prev, prevWhy) {
         if (alive && !alive()) return;
         if (prevWhy === 'timeout') return cb(null);
-        var good = familyDetailsValid(hit, type, id), oldGood = familyDetailsValid(prev, type, id);
+        var good = familyDetailsValid(hit, type, id);
         function mergeEvidence(out, prior) {
           if (!prior || !familyDetailsValid(prior, type, id)) return out;
           var f = extend({}, out.familyCert);
@@ -1386,18 +1461,23 @@
           if (prior.familyCert.adult === true) f.adult = true;
           out.familyCert = f; return out;
         }
-        function current(c) { return c && Object.prototype.hasOwnProperty.call(c.familyCert, 'adult'); }
-        // Старые det2/fdet1 без adult перепроверяем; известные строгие маркировки не теряем.
-        if ((good && current(hit)) || (oldGood && current(prev))) {
-          var useHit = good && current(hit);
-          var out = familyDetailsCopy(useHit ? hit : prev);
-          return cb(mergeEvidence(out, useHit ? prev : hit));
+        function current(c) {
+          if (!c || !Object.prototype.hasOwnProperty.call(c.familyCert, 'adult') || !familyLocalizationCurrent(c)) return false;
+          // Отрицательное подтверждение перепроверяем через неделю, не удаляя возрастные данные.
+          var l = c.familyLocalization;
+          return l.source !== 'unconfirmed' || (typeof l.checkedAt === 'number' && now() >= l.checkedAt && now() - l.checkedAt < 7 * DAY);
         }
-        var append = type === 'movie' ? 'keywords,credits,release_dates,external_ids' : 'keywords,credits,content_ratings,external_ids';
+        // Старые det2/fdet1 без adult или E.3 перепроверяем; известные строгие маркировки не теряем.
+        // det2 используется только как дополнительное возрастное доказательство.
+        if (good && current(hit)) return cb(mergeEvidence(familyDetailsCopy(hit), prev));
+        var append = type === 'movie' ? 'keywords,credits,release_dates,external_ids,translations' : 'keywords,credits,content_ratings,external_ids,translations';
+        // Запоминаем язык фактического запроса, а не настройку на момент ответа.
+        var requestedLang = tmdbLang();
+        if (requestedLang !== lang) return cb(null);
         Net.get(tmdbUrl(type + '/' + id, { append_to_response: append }), function (d) {
           if (alive && !alive()) return;
           var c = null;
-          try { if (d && d.id === id) c = compact(type, d); } catch (e) { noteError('family.details', e); }
+          try { if (d && d.id === id) c = familyApplyLocalization(compact(type, d), d, requestedLang); } catch (e) { noteError('family.details', e); }
           if (!familyDetailsValid(c, type, id)) return cb(null);
           // Сохраняем объединённые доказательства: более мягкий ответ не отменяет известное ограничение.
           c = mergeEvidence(mergeEvidence(c, hit), prev);
@@ -2603,6 +2683,8 @@
       var admission = familyAgeDecision(c, ans.age);
       if (admission.status === 'DENY' || (final && admission.status !== 'ALLOW')) return admission.reason;
       if (c.genres.indexOf(27) > -1 || c.genres.indexOf(10752) > -1) return 'kids_genre';
+      var localization = familyLocalizationReason(c);
+      if (localization) return localization;
     }
 
     return '';
@@ -3800,6 +3882,7 @@
       q: round3(p.q), a: round3(p.a), an: round3(p.an), m: round3(p.m), n: round3(p.n), s: round3(p.s), f: round3(p.f), y: round3(p.y),
       src: it.src || null,
       familyPools: it.familyLanes ? Object.keys(it.familyLanes) : undefined,
+      familyLocalization: it.familyAdmission && c.familyLocalization ? c.familyLocalization.source : undefined,
       familyScore: p.familyWeights ? { weights: p.familyWeights, quality: round3(p.q), taste: round3(p.a), mood: round3(p.m), relevance: round3(p.f), adult: round3(p.adult) } : undefined,
       coll: c.coll || null,
       anim: isAnimated(c),
