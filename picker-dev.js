@@ -5383,8 +5383,9 @@
     '.pkr-last b{font-weight:600;margin-right:.6em}',
     '.pkr-last i{font-style:normal;opacity:.6}',
     '.pkr-last.focus{background:#fff;color:#111}',
-    '.pkr-last--family{max-width:100%;border-radius:1em;white-space:normal}',
-    '.pkr-last--family i{display:block;margin-top:.3em;opacity:.85;white-space:normal}',
+    /* Два пресета — два самостоятельных ряда для геометрической навигации пультом. */
+    '.pkr-repeat-row{display:block}',
+    '.pkr-repeat-row .pkr-last{vertical-align:top;max-width:100%;white-space:normal;word-wrap:break-word;overflow-wrap:break-word}',
 
     /* Чипы ответов */
     '.pkr-chips{line-height:1}',
@@ -5857,34 +5858,38 @@
       var focusEl = null;
 
       if (n === 0) {
-        var prev = store('last_answers', null);
-        prev = normalizeAnswers(prev);
+        var familyPrev = latestFamilyPreset(), familyPrevOwner = wizardOwner;
+        var hasFamilyRepeat = familyPrevOwner !== null && familyOwner() === familyPrevOwner && familyPrev &&
+          familyPrev.company === 'kids' && firstMissingAnswer(familyPrev) === -1;
+        // Одинаковая разметка, фокус и обработка входа для обоих повторов.
+        // Если есть семейный пресет, каждый повтор занимает отдельный ряд:
+        // gridMove не объединит их по базовой линии текста и не пропустит один из них.
+        var appendRepeat = function (title, preset, tag, applyPreset) {
+          var btn = $('<div class="pkr-last selector">' + svg('refresh') +
+            '<span><b>' + esc(title) + '</b><i>' + esc(wizardDescribe(preset).join(' · ')) + '</i></span></div>');
+          btn.on('hover:enter', safeUi(function () {
+            if (view !== 'wizard' || step !== 0 || !btn.closest(body).length) return;
+            applyPreset();
+          }, tag));
+          bindFocus(btn);
+          wrap.append(hasFamilyRepeat ? $('<div class="pkr-repeat-row"></div>').append(btn) : btn);
+        };
+        var prev = normalizeAnswers(store('last_answers', null));
         if (prev.time && prev.company && (prev.mood || prev.company === 'kids')) {
-          var lastBtn = $('<div class="pkr-last selector">' + svg('refresh') +
-            '<span><b>Как в прошлый раз</b><i>' + esc(wizardDescribe(prev).join(' · ')) + '</i></span></div>');
-          lastBtn.on('hover:enter', safeUi(function () {
-            if (view !== 'wizard' || step !== 0 || !lastBtn.closest(body).length) return;
+          appendRepeat('Как в прошлый раз', prev, 'last', function () {
             if (familyOwner() !== wizardOwner) return renderError('profile_changed');
             ans = extend(prev, {}); var ps = presetStep(ans);
             if (ps !== -1) renderWizard(ps); else startRun();
-          }, 'last'));
-          bindFocus(lastBtn);
-          wrap.append(lastBtn);
+          });
         }
-        var familyPrev = latestFamilyPreset(), familyPrevOwner = wizardOwner;
-        if (familyPrevOwner !== null && familyOwner() === familyPrevOwner && familyPrev &&
-            familyPrev.company === 'kids' && firstMissingAnswer(familyPrev) === -1) {
-          var familyBtn = $('<div class="pkr-last pkr-last--family selector">' + svg('refresh') +
-            '<span><b>Повторить семейный подбор</b><i>' + esc(wizardDescribe(familyPrev).join(' · ')) + '</i></span></div>');
-          familyBtn.on('hover:enter', safeUi(function () {
-            if (view !== 'wizard' || step !== 0 || !familyBtn.closest(body).length) return;
+        if (hasFamilyRepeat) {
+          appendRepeat('Повторить семейный подбор', familyPrev, 'family:last', function () {
             if (familyOwner() !== familyPrevOwner || wizardOwner !== familyPrevOwner) return renderError('profile_changed');
             // Подтверждаем ровно тот полный пресет, который показан на плитке, не перечитываем другой возраст.
             ans = normalizeAnswers(familyPrev);
             if (ans.company !== 'kids' || firstMissingAnswer(ans) !== -1) { ans = {}; return renderWizard(0); }
             startRun();
-          }, 'family:last'));
-          bindFocus(familyBtn); wrap.append(familyBtn);
+          });
         }
       }
 
