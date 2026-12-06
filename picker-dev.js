@@ -250,70 +250,200 @@
     }
   }
 
-  // Наблюдатель встроенного HTML video; поддержка только при достаточном контракте событий.
-  // События create/ready несут одну и ту же data, destroy/external прекращают наблюдение.
-  // Метка в объекте Activity действует только в памяти текущего запуска. Ничего не пишем в card Lampa.
+  // F-WATCH2: контекст открытой семейной карточки и локальная телеметрия Lampa.
+  // Не зависим от имени проигрывающего компонента. Timeline.update/file_view сами по себе
+  // не доказывают локальный просмотр: upstream не передаёт received в событие update.
   var familyPlayback = (function () {
-    var installed = false, attempted = false, pending = null, launch = null, session = null, seq = 0;
-    var MAX_PENDING = 15 * 60 * 1000;
-    function activeMatch(p) {
+    var installed = false, attempted = false, p = null, x = null, timer = null, seq = 0;
+    var WAIT = 30 * 60 * 1000;
+    function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+    function obj(o) { return familyRecord(o); }
+    function num(n) { return typeof n === 'number' && isFinite(n); }
+    function idOf(v) {
+      if (typeof v === 'string' && /^[1-9][0-9]*$/.test(v)) v = Number(v);
+      return num(v) && v > 0 && v <= 9007199254740991 && Math.floor(v) === v ? v : null;
+    }
+    // Только известные контейнеры идентичности. Не сканируем playlist, URL, произвольные поля.
+    // Отсутствие доказательства отличается от противоречия. Partial ID может только подтвердить
+    // уже типизированное доказательство, но не заменить его.
+    function identity(o) {
+      var parts = [], seen = [], bad = false;
+      function visit(a, depth) {
+        if (!obj(a) || seen.indexOf(a) >= 0) return;
+        if (seen.length >= 16) { bad = true; return; }
+        seen.push(a);
+        if (own(a, 'id') && a.id !== undefined && a.id !== null && a.id !== '') {
+          var id = idOf(a.id), type = null, source = a.source || null;
+          if (!id || (source && source !== 'tmdb')) bad = true;
+          function typed(v) {
+            if (v === undefined || v === null || v === '') return;
+            if (v !== 'movie' && v !== 'tv') { bad = true; return; }
+            if (type && type !== v) bad = true;
+            type = v;
+          }
+          typed(a.method); typed(a.media_type);
+          var tv = typeof a.first_air_date === 'string' && (isArray(a.seasons) ||
+            (num(a.number_of_seasons) && num(a.number_of_episodes)));
+          var movie = typeof a.release_date === 'string' && num(a.runtime) && a.runtime > 0 && !tv;
+          if (a.type === 'movie' || a.type === 'tv') typed(a.type);
+          else if (a.type !== undefined && a.type !== null && a.type !== '') {
+            if (!(tv && ['Scripted','Reality','Documentary','News','Talk Show','Miniseries','Video'].indexOf(a.type) >= 0)) bad = true;
+          }
+          if (tv) typed('tv'); if (movie) typed('movie');
+          parts.push({ id: id, type: type, source: source });
+        }
+        if (depth > 0) ['card','movie','data','object','params'].forEach(function (k) {
+          if (obj(a[k])) visit(a[k], depth - 1);
+        });
+      }
+      visit(o, 2);
+      var first = null, kind = null, strong = null;
+      parts.forEach(function (r) {
+        if (first !== null && first !== r.id) bad = true;
+        first = r.id;
+        if (r.type && kind && kind !== r.type) bad = true;
+        if (r.type) kind = r.type;
+        if (r.source === 'tmdb' && r.type && r.id) strong = keyOf(r.type, r.id);
+      });
+      return { bad: bad, k: bad ? null : strong, id: first, type: kind };
+    }
+    function agrees(e, k) {
+      var a = identity(e), bits = k.split(':');
+      return !a.bad && (!a.k || a.k === k) && (a.id === null || String(a.id) === bits[1]) && (!a.type || a.type === bits[0]);
+    }
+    function diag(reason, extra) {
+      if (!p || !p.journal || p.notes >= 18) return;
       try {
-        if (!p || !familyContextLive(p.ctx)) return false;
-        var a = Lampa.Activity.active();
-        return !!a && a.component === 'full' && a.pickerFamilySession === p.token &&
-          familyMediaKey({ source: a.source, id: a.id, method: a.method }) === p.k;
+        // Не возвращаем удалённые/вытесненные журналы и не пишем после смены профиля.
+        if (!familyContextLive(p.ctx) || Journal.list().indexOf(p.journal) < 0) return;
+        var a = { k: p.k, why: reason, age: p.ctx.age };
+        if (extra) each(extra, function (v, k) { a[k] = v; });
+        p.notes++;
+        Journal.action(p.journal, 'family_watch', null, a);
+      } catch (e) {}
+    }
+    function active() { try { return Lampa.Activity.active() || null; } catch (e) { return null; } }
+    function playerData() { try { return Lampa.Player && typeof Lampa.Player.playdata === 'function' ? Lampa.Player.playdata() || null : null; } catch (e) { return null; } }
+    function opened() { try { return !!(Lampa.Player && Lampa.Player.opened && Lampa.Player.opened()); } catch (e) { return false; } }
+    function videos() {
+      try { var r = Lampa.Player.render(); r = r && (r[0] || r); return r && r.querySelectorAll ? r.querySelectorAll('video') : []; }
+      catch (e) { return []; }
+    }
+    function resetSample() { if (x) x.prev = null; }
+    function detach() {
+      if (x && x.video) try {
+        x.video.removeEventListener('timeupdate', onVideo); x.video.removeEventListener('ended', onVideo);
+        ['seeking','seeked','pause','ratechange','emptied'].forEach(function (n) { x.video.removeEventListener(n, resetSample); });
+      } catch (e) {}
+      x = null;
+    }
+    function stop(why) {
+      if (p && why) diag(why);
+      detach(); p = null;
+      if (timer !== null) { clearInterval(timer); timer = null; }
+    }
+    function fullMatch(a) {
+      return !!p && !!a && a.component === 'full' && a.pickerFamilySession === p.token && identity(a).k === p.k;
+    }
+    function stackLinked(a) {
+      // Если форк даёт общий стек Activity, допускаем непрозрачный дочерний экран
+      // только при сохранённом исходном full. Для запуска тогда нужна точная identity в Player data.
+      try {
+        if (typeof Lampa.Activity.all !== 'function') return null;
+        var list = Lampa.Activity.all(), idx = isArray(list) ? list.indexOf(p.anchor) : -1;
+        if (idx < 0 || list[list.length - 1] !== a || !fullMatch(p.anchor)) return false;
+        for (var i = idx + 1; i < list.length; i++) {
+          var item = list[i];
+          if (!item || item.component === 'full' || item.component === 'lampa_picker' || !agrees(item, p.k)) return false;
+        }
+        return true;
       } catch (e) { return false; }
     }
-    function stop() {
-      if (session && session.video) {
-        try { session.video.removeEventListener('timeupdate', sample); session.video.removeEventListener('seeking', resetSample);
-          session.video.removeEventListener('pause', resetSample); session.video.removeEventListener('ended', sample); } catch (e) {}
+    function live(transition) {
+      if (!p) return false;
+      if (!familyContextLive(p.ctx)) { stop('profile_changed'); return false; }
+      var t = now();
+      if (t < p.t || (!p.started && t - p.t > WAIT)) { stop('start_timeout'); return false; }
+      var a = active();
+      if (!p.active) {
+        if (!fullMatch(a)) return false;
+        p.anchor = a; p.active = a;
       }
-      session = null; launch = null; pending = null;
+      var stack = stackLinked(a), id = identity(a);
+      if (stack === false || !a || !agrees(a, p.k) || (a.component === 'full' && !fullMatch(a)) ||
+          (id.k !== p.k && stack !== true)) { stop('identity_or_stack_lost'); return false; }
+      if (a !== p.active) {
+        // Новый экран допустим только по наблюдаемому переходу; stack не заменяет событие.
+        if (!transition || x || a.component === 'lampa_picker') { stop('context_lost'); return false; }
+        p.active = a;
+      }
+      return true;
     }
-    function resetSample() { if (session) session.prev = null; }
-    function arm(it, ctx, activity) {
-      stop();
-      if (!installed || !familyContextLive(ctx) || !it || !it.c) return;
+    function hashOf(v) {
+      return (typeof v === 'number' && isFinite(v) || typeof v === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(v)) && String(v) !== '0' ? String(v) : null;
+    }
+    function position(tl) {
+      if (!obj(tl) || !num(tl.time) || !num(tl.duration) || tl.duration <= 0 || tl.time < 0 || tl.time > tl.duration + 1) return null;
+      return { pos: tl.time, d: tl.duration };
+    }
+    function snapshot() {
+      // Исходные тайм-коды только как отрицательная/дополнительная проверка, не как доказательство.
+      try {
+        var name = Lampa.Timeline && typeof Lampa.Timeline.filename === 'function' ? Lampa.Timeline.filename() : 'file_view';
+        if (typeof name !== 'string' || !/^file_view(?:_[a-zA-Z0-9_-]+)?$/.test(name)) return null;
+        var raw = Lampa.Storage.get(name, {}); if (typeof raw === 'string') raw = JSON.parse(raw);
+        if (!obj(raw) || Object.keys(raw).length > 10000) return null;
+        var out = Object.create(null);
+        each(raw, function (r, k) { var v = position(r); if (hashOf(k) && v) out[k] = v.pos; });
+        return out;
+      } catch (e) { return null; }
+    }
+    function arm(it, ctx, activity, journal) {
+      stop('new_card');
+      if (!installed || !familyContextLive(ctx) || !it || !it.c || opened()) return;
       var card = miniCard(it.c); card.source = 'tmdb';
       var k = familyMediaKey(card);
       if (!k || k !== it.k || it.id !== it.c.id || it.type !== it.c.type) return;
       var token = String(now()) + ':' + (++seq) + ':' + String(Math.random());
-      pending = { ctx: { owner: ctx.owner, age: ctx.age }, k: k, card: card, token: token,
-        t: now(), isolate: familyNoPriorHistory(k, it.id) };
+      p = { ctx: { owner: ctx.owner, age: ctx.age }, k: k, card: card, token: token, t: now(), active: null,
+        baseline: snapshot(), isolate: familyNoPriorHistory(k, it.id), started: false, journal: journal, notes: 0 };
       activity.pickerFamilySession = token;
+      diag('armed'); timer = setInterval(poll, 1000);
+    }
+    function outside(data) {
+      // Любой достоверно идентифицированный несвязанный запуск делает прошлую пассивную изоляцию неоднозначной.
+      var a = identity(active()), b = identity(data), k = b.k || a.k;
+      if (k && !a.bad && !b.bad && agrees(active(), k) && agrees(data, k)) familyRevokePassive(k);
+    }
+    function validData(data) { return obj(data) && !data.iptv && !data.tv && agrees(data, p.k) &&
+      (identity(active()).k === p.k || identity(data).k === p.k); }
+    function newSession(data, eventReady) {
+      if (!live(false) || !validData(data)) { if (p) stop('player_identity_conflict'); outside(data); return false; }
+      detach();
+      var tl = obj(data.timeline) ? data.timeline : null, hash = tl ? hashOf(tl.hash) : null;
+      var old = tl ? position(tl) : null;
+      // Не нейтрализуем взрослую историю при прежнем тайм-коде, даже если его не было в Favorite.
+      if ((old && old.pos > 0) || (hash && p.baseline && p.baseline[hash] > 0)) p.isolate = false;
+      x = { data: data, ready: !!eventReady, tl: tl, hash: hash, video: null, mode: null,
+        prev: null, seconds: 0, wall: 0, ranges: [], confirmed: false, complete: false };
+      diag('player_bound'); return true;
     }
     function create(e) {
-      if (!installed) return;
-      var p = pending, data = e && e.data;
-      stop();
-      var k = familyMediaKey(data && data.card);
-      if (!p || now() < p.t || now() - p.t > MAX_PENDING || !activeMatch(p) || !k || k !== p.k || data.iptv || data.tv) {
-        // Повторный запуск извне не доказывает взрослый просмотр, но делает прежнюю изоляцию неоднозначной.
-        familyRevokePassive(k);
-        return;
-      }
-      launch = { p: p, data: data };
+      var data = e && e.data;
+      if (!p) { outside(data); return; }
+      if (!newSession(data, false) && p) stop('create_rejected');
     }
     function ready(data) {
-      var a = launch;
-      launch = null;
-      if (!a || data !== a.data || !activeMatch(a.p) || familyMediaKey(data.card) !== a.p.k) return;
-      try {
-        var root = Lampa.Player.render(); root = root && (root[0] || root);
-        var list = root && root.querySelectorAll && root.querySelectorAll('video');
-        if (!list || list.length !== 1) return;
-        var video = list[0];
-        if (!video || !video.addEventListener || !video.removeEventListener) return;
-        session = { p: a.p, data: data, video: video, prev: null, seconds: 0, wall: 0, ranges: [], confirmed: false, complete: false };
-        video.addEventListener('timeupdate', sample); video.addEventListener('seeking', resetSample);
-        video.addEventListener('pause', resetSample); video.addEventListener('ended', sample);
-      } catch (e) { stop(); }
+      if (!p) return;
+      if (x && x.data !== data) { stop('stale_ready'); return; }
+      if (!x && !newSession(data, true)) return;
+      if (!live(false) || !validData(data)) { stop('ready_rejected'); return; }
+      x.ready = true; poll();
     }
-    function addCoverage(x, from, to) {
-      var ranges = x.ranges, out = [], inserted = false;
-      for (var i = 0; i < ranges.length; i++) {
-        var r = ranges[i];
+    function addCoverage(from, to) {
+      var out = [], inserted = false;
+      for (var i = 0; i < x.ranges.length; i++) {
+        var r = x.ranges[i];
         if (r[1] < from) out.push(r);
         else if (to < r[0]) { if (!inserted) { out.push([from, to]); inserted = true; } out.push(r); }
         else { from = Math.min(from, r[0]); to = Math.max(to, r[1]); }
@@ -322,56 +452,120 @@
       if (out.length > 128) return false;
       x.ranges = out; return true;
     }
-    function sample(e) {
-      var x = session;
-      if (!x || !e || e.target !== x.video) return;
+    function validSession() {
+      if (!p || !x || !live(false)) return false;
+      if (!validData(x.data)) { stop('player_identity_conflict'); return false; }
+      var work = playerData();
+      if (work && work !== x.data) { stop('player_changed'); return false; }
+      if (x.tl && (x.data.timeline !== x.tl || hashOf(x.tl.hash) !== x.hash)) { stop('timeline_changed'); return false; }
+      if (x.tl && x.tl.profile != null && String(x.tl.profile) !== '0' && String(x.tl.profile) !== p.ctx.owner) { stop('timeline_profile'); return false; }
+      return true;
+    }
+    function accumulate(pos, d, rate, mode) {
+      if (!num(pos) || !num(d) || pos < 0 || d <= 0 || pos > d + 1 || !num(rate) || rate <= 0 || rate > 2 ||
+          (typeof document !== 'undefined' && document.hidden)) { resetSample(); return; }
+      var t = now(), old = x.prev;
+      if (old && t === old.t && pos === old.pos) return;
+      x.prev = { t: t, pos: pos, d: d, rate: rate };
+      if (!old) return;
+      if (old.d !== d) { stop('duration_changed'); return; }
+      if (old.rate !== rate) return;
+      var wall = (t - old.t) / 1000, delta = pos - old.pos;
+      if (wall <= 0 || wall > 3 || delta <= 0 || delta > wall * rate + 0.25) return;
+      var played = Math.min(delta, wall * rate);
+      if (!addCoverage(old.pos, old.pos + played)) { stop('coverage_limit'); return; }
+      if (!p.started) { p.started = true; diag('playback_started', { proof: mode }); }
+      x.seconds += played; x.wall += Math.min(wall, played / rate);
+      var covered = 0; x.ranges.forEach(function (r) { covered += r[1] - r[0]; });
+      var enough = x.seconds >= 60 && x.wall >= 60 && covered >= 60;
+      var complete = enough && pos / d >= 0.85 && covered >= d * 0.8;
+      if ((!x.confirmed && enough) || (!x.complete && complete)) {
+        // Один сигнал на фильм/сериал; повтор того же эпизода не обновляет вес/дату.
+        var oldRec = contextStore(p.ctx, 'viewed', {})[p.k];
+        var newRecord = !oldRec || (!oldRec.complete && complete);
+        if (newRecord) familyRecordView(p.ctx, p.card, x.seconds, complete, p.isolate && mode === 'video');
+        x.confirmed = true; x.complete = complete;
+        diag(complete ? 'complete' : 'partial', { proof: mode, seconds: Math.floor(x.seconds), covered: Math.floor(covered), recorded: newRecord });
+      }
+    }
+    function sampleVideo() {
+      if (!validSession() || !opened() || !x.video) return;
+      var v = x.video, list = videos();
+      if (list.length !== 1 || list[0] !== v) { stop('video_changed'); return; }
+      if (!v.currentSrc) { resetSample(); return; }
+      if (x.src && x.src !== v.currentSrc) { stop('media_changed'); return; }
+      x.src = v.currentSrc;
+      if (v.paused || v.seeking) { resetSample(); return; }
+      accumulate(v.currentTime, v.duration, v.playbackRate, 'video');
+    }
+    function onVideo(e) { try { if (x && e && e.target === x.video) sampleVideo(); } catch (err) { stop('observer_error'); } }
+    function bindVideo(v) {
+      if (!v || !v.addEventListener || !v.removeEventListener) return false;
+      x.video = v; x.mode = 'video'; x.prev = null;
+      v.addEventListener('timeupdate', onVideo); v.addEventListener('ended', onVideo);
+      ['seeking','seeked','pause','ratechange','emptied'].forEach(function (n) { v.addEventListener(n, resetSample); });
+      return true;
+    }
+    function poll() {
       try {
-        if (!activeMatch(x.p) || !Lampa.Player.opened() || familyMediaKey(x.data.card) !== x.p.k) return stop();
-        var v = x.video, d = v.duration, pos = v.currentTime, t = now();
-        // Смена медиа в том же DOM-элементе не относится автоматически к исходной карточке.
-        // URL не сохраняется и не попадает в журнал; сравнение только в памяти сеанса.
-        if (typeof v.currentSrc !== 'string' || !v.currentSrc) { x.prev = null; return; }
-        if (x.src && x.src !== v.currentSrc) return stop();
-        x.src = v.currentSrc;
-        if (v.paused || v.seeking || (typeof document !== 'undefined' && document.hidden) ||
-            typeof d !== 'number' || !isFinite(d) || d <= 0 || typeof pos !== 'number' || !isFinite(pos) || pos < 0 || pos > d + 1 ||
-            typeof v.playbackRate !== 'number' || !isFinite(v.playbackRate) || v.playbackRate <= 0 || v.playbackRate > 2) { x.prev = null; return; }
-        var prior = x.prev; x.prev = { t: t, pos: pos, d: d };
-        if (!prior || prior.d !== d) { if (prior && prior.d !== d) { x.seconds = 0; x.wall = 0; x.ranges = []; } return; }
-        var wall = (t - prior.t) / 1000, delta = pos - prior.pos;
-        // Не засчитываем скачки, перемотку, паузу, задний ход, длинный разрыв между событиями.
-        if (wall <= 0 || wall > 3 || delta <= 0 || delta > wall * v.playbackRate + 0.25) return;
-        var played = Math.min(delta, wall * v.playbackRate);
-        if (!addCoverage(x, prior.pos, prior.pos + played)) return stop();
-        x.seconds += played; x.wall += wall;
-        var covered = 0; for (var i = 0; i < x.ranges.length; i++) covered += x.ranges[i][1] - x.ranges[i][0];
-        var enough = x.seconds >= 60 && x.wall >= 60 && covered >= 60;
-        var complete = enough && pos / d >= 0.85 && covered >= d * 0.8;
-        if ((!x.confirmed && enough) || (!x.complete && complete)) {
-          familyRecordView(x.p.ctx, x.p.card, x.seconds, complete, x.p.isolate);
-          x.confirmed = true; x.complete = complete;
+        if (!p || !live(false)) return;
+        var work = playerData();
+        // Общий API playdata: события create/ready не обязательны, если есть текущий live work.
+        if (!x && work && opened()) { if (!newSession(work, false)) return; }
+        if (!x || !validSession()) return;
+        if (!opened()) { if (x.wasOpen) stop('player_closed'); else resetSample(); return; }
+        x.wasOpen = true;
+        if (!x.ready && work !== x.data) return;
+        var list = videos();
+        if (list.length > 1) { stop('ambiguous_video'); return; }
+        if (x.video) { sampleVideo(); return; }
+        if (list.length === 1) {
+          // Никогда не суммируем два разных канала измерения.
+          if (x.mode === 'timeline') { x.seconds = 0; x.wall = 0; x.ranges = []; }
+          if (bindVideo(list[0])) sampleVideo();
+          return;
         }
-      } catch (err) { stop(); log('family playback', err); }
+        // Только живой объект текущего локального плеера, не копия file_view или событие sync.
+        // Lampa Timeline.view возвращает отдельный объект с handler, work.timeline обновляется плеером.
+        if (work !== x.data || x.timelineUnsafe || !x.tl || !x.hash || typeof x.tl.handler !== 'function' || x.tl.stop_recording || x.tl.waiting_for_user) { resetSample(); return; }
+        var v = position(x.tl);
+        if (!v) { resetSample(); return; }
+        x.mode = 'timeline'; accumulate(v.pos, v.d, 1, 'timeline');
+      } catch (e) { stop('observer_error'); }
     }
     function external(data) {
-      if (!installed) return;
-      familyRevokePassive(familyMediaKey(data && data.card)); stop();
+      if (!p) { outside(data); return; }
+      if (!live(false) || !validData(data)) { stop('external_identity_conflict'); outside(data); return; }
+      // Сам факт вызова внешнего плеера ничего не доказывает. Если форк предоставляет
+      // живой work, poll может подтвердить локальную телеметрию, иначе только диагностируем.
+      if (playerData() === data && opened()) { if (!x) newSession(data, false); return; }
+      diag('external_no_local_telemetry'); stop();
     }
     function activity(e) {
-      if (!e || e.type !== 'start') return;
-      var p = session ? session.p : launch ? launch.p : pending;
-      if (p && !activeMatch(p)) stop();
+      if (!p || !e || e.type !== 'start') return;
+      var a = active();
+      if (!a || (e.component && e.component !== a.component) || (e.object && !agrees(e.object, p.k))) { stop('activity_conflict'); return; }
+      if (!live(true) && p) stop('context_lost');
+    }
+    function timelineUpdate(e) {
+      // update в upstream не содержит received. Не начисляем ни секунды из хранилища.
+      // Только диагностируем совпадение хеша в текущем сеансе; не переносим чужой progress.
+      if (!p || !x || !x.hash || !e || !e.data || hashOf(e.data.hash) !== x.hash) return;
+      if (e.data.road === x.tl) { x.timelineUnsafe = true; if (x.mode === 'timeline') stop('timeline_shared_object'); return; }
+      if (!x.storageSeen) { x.storageSeen = true; diag('timeline_update_observed'); }
     }
     function install() {
-      if (attempted) return;
-      attempted = true;
+      if (attempted) return; attempted = true;
       try {
-        if (!Lampa.Player || !Lampa.Player.listener || !Lampa.Player.listener.follow || !Lampa.Player.render || !Lampa.Player.opened || !Lampa.Activity.active || !Lampa.Listener || !Lampa.Listener.follow) return;
-        Lampa.Player.listener.follow('create', create);
-        Lampa.Player.listener.follow('ready', ready);
-        Lampa.Player.listener.follow('destroy', stop);
-        Lampa.Player.listener.follow('external', external);
+        if (!Lampa.Activity || !Lampa.Activity.active || !Lampa.Listener || !Lampa.Listener.follow || !Lampa.Player) return;
         Lampa.Listener.follow('activity', activity);
+        var pl = Lampa.Player.listener;
+        if (pl && pl.follow) {
+          pl.follow('create', create); pl.follow('ready', ready);
+          pl.follow('destroy', function () { stop('player_closed'); }); pl.follow('external', external);
+        } else if (typeof Lampa.Player.playdata !== 'function') return;
+        if (Lampa.Timeline && Lampa.Timeline.listener && Lampa.Timeline.listener.follow) Lampa.Timeline.listener.follow('update', timelineUpdate);
+        if (Lampa.Storage && Lampa.Storage.listener && Lampa.Storage.listener.follow) Lampa.Storage.listener.follow('change', function () { if (p && !familyContextLive(p.ctx)) stop('profile_changed'); });
         installed = true;
       } catch (e) { stop(); }
     }
@@ -1962,8 +2156,8 @@
     }
     each(fb.opened, function (rec, k) {
       if (!valid(rec, k) || (fb.rejected[k] && fb.rejected[k].t >= rec.t)) return;
-      // Открытие = интерес, не просмотр и не опорный фильм.
-      put(rec.card, 0.25, 'family_opened', rec.t);
+      // F-WATCH2 B.2/C.1: открытие и частичный просмотр не обучают вкус.
+      put(rec.card, 0, 'family_opened', rec.t);
     });
     each(fb.rejected, function (rec, k) {
       if (!valid(rec, k)) return;
@@ -6344,7 +6538,7 @@
       if (state.page.indexOf(it) < 0) return;
       if (state && state.ans.company === 'kids' && familyFinalReason(it, state.ans, state.profile)) return;
       if (state) { Journal.action(state.journal, 'open', it); state.pageOpened = true; state.seenRow = []; }
-      openCard(it, ctx);
+      openCard(it, ctx, state.journal);
     }
 
     // Рейтинги КП/IMDb подгружаются только для видимых карточек
@@ -6683,7 +6877,7 @@
     return null;
   }
 
-  function openCard(it, ctx) {
+  function openCard(it, ctx, journal) {
     var fb = feedback(ctx);
     fb.opened[it.k] = { t: now(), card: miniCard(it.c) };
     saveFeedback(fb, ctx);
@@ -6697,7 +6891,7 @@
       card: it.c.card || { id: it.id },
       source: 'tmdb'
     };
-    if (ctx) familyPlayback.arm(it, ctx, activity);
+    if (ctx) familyPlayback.arm(it, ctx, activity, journal);
     else familyPlayback.stop();
     try { Lampa.Activity.push(activity); } catch (e) { familyPlayback.stop(); throw e; }
   }
