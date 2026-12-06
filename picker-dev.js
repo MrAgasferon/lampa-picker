@@ -5249,7 +5249,7 @@
     try { Lampa.Storage.set(key, value); } catch (e) {}
   }
 
-  // Пресет семейной анкеты хранится отдельно; повтор всегда требует подтверждения возраста.
+  // Семейный пресет хранится отдельно. F-UX1: явное OK по полной плитке подтверждает все отображённые ответы.
   function saveFamilyPreset(ctx, answers) {
     var a = normalizeAnswers(answers);
     if (!familyContextLive(ctx) || a.company !== 'kids' || a.age !== ctx.age || firstMissingAnswer(a) !== -1) throw new Error('family_context');
@@ -5383,6 +5383,8 @@
     '.pkr-last b{font-weight:600;margin-right:.6em}',
     '.pkr-last i{font-style:normal;opacity:.6}',
     '.pkr-last.focus{background:#fff;color:#111}',
+    '.pkr-last--family{max-width:100%;border-radius:1em;white-space:normal}',
+    '.pkr-last--family i{display:block;margin-top:.3em;opacity:.85;white-space:normal}',
 
     /* Чипы ответов */
     '.pkr-chips{line-height:1}',
@@ -5869,14 +5871,18 @@
           bindFocus(lastBtn);
           wrap.append(lastBtn);
         }
-        var familyPrev = latestFamilyPreset();
-        if (familyPrev) {
-          var familyBtn = $('<div class="pkr-last selector">' + svg('refresh') +
+        var familyPrev = latestFamilyPreset(), familyPrevOwner = wizardOwner;
+        if (familyPrevOwner !== null && familyOwner() === familyPrevOwner && familyPrev &&
+            familyPrev.company === 'kids' && firstMissingAnswer(familyPrev) === -1) {
+          var familyBtn = $('<div class="pkr-last pkr-last--family selector">' + svg('refresh') +
             '<span><b>Повторить семейный подбор</b><i>' + esc(wizardDescribe(familyPrev).join(' · ')) + '</i></span></div>');
           familyBtn.on('hover:enter', safeUi(function () {
             if (view !== 'wizard' || step !== 0 || !familyBtn.closest(body).length) return;
-            if (familyOwner() !== wizardOwner) return renderError('profile_changed');
-            ans = normalizeAnswers(familyPrev); renderWizard(2);
+            if (familyOwner() !== familyPrevOwner || wizardOwner !== familyPrevOwner) return renderError('profile_changed');
+            // Подтверждаем ровно тот полный пресет, который показан на плитке, не перечитываем другой возраст.
+            ans = normalizeAnswers(familyPrev);
+            if (ans.company !== 'kids' || firstMissingAnswer(ans) !== -1) { ans = {}; return renderWizard(0); }
+            startRun();
           }, 'family:last'));
           bindFocus(familyBtn); wrap.append(familyBtn);
         }
