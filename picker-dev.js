@@ -337,8 +337,15 @@
       } catch (e) {}
       x = null;
     }
-    function stop(why) {
-      if (p && why) diag(why);
+    function stop(why, extra) {
+      if (p && why) {
+        var info = extra || {};
+        if (x) {
+          info.seconds = Math.floor(x.seconds); info.wall = Math.floor(x.wall);
+          info.covered = Math.floor(coveredSeconds());
+        }
+        diag(why, info);
+      }
       detach(); p = null;
       if (timer !== null) { clearInterval(timer); timer = null; }
     }
@@ -425,7 +432,7 @@
       // Не нейтрализуем взрослую историю при прежнем тайм-коде, даже если его не было в Favorite.
       if ((old && old.pos > 0) || (hash && p.baseline && p.baseline[hash] > 0)) p.isolate = false;
       x = { data: data, ready: !!eventReady, tl: tl, hash: hash, video: null, mode: null,
-        prev: null, seconds: 0, wall: 0, ranges: [], confirmed: false, complete: false };
+        prev: null, seconds: 0, wall: 0, ranges: [], coverageDebt: 0, durationRef: null, durationMax: null, firstSampleAt: null, confirmed: false, complete: false };
       diag('player_bound'); return true;
     }
     function create(e) {
@@ -449,8 +456,23 @@
         else { from = Math.min(from, r[0]); to = Math.max(to, r[1]); }
       }
       if (!inserted) out.push([from, to]);
-      if (out.length > 128) return false;
-      x.ranges = out; return true;
+      // Ограничиваем память, но не отменяем подтверждённый сеанс из-за фрагментации.
+      // Удаление самого короткого интервала только уменьшает доказанное покрытие.
+      if (out.length > 128) {
+        var shortest = 0;
+        for (var j = 1; j < out.length; j++) if (out[j][1] - out[j][0] < out[shortest][1] - out[shortest][0]) shortest = j;
+        out.splice(shortest, 1);
+      }
+      x.ranges = out;
+    }
+    function coveredSeconds() {
+      var covered = 0;
+      x.ranges.forEach(function (r) { covered += r[1] - r[0]; });
+      return Math.max(0, covered - x.coverageDebt);
+    }
+    function resetEvidence() {
+      x.prev = null; x.seconds = 0; x.wall = 0; x.ranges = []; x.coverageDebt = 0;
+      x.durationRef = null; x.durationMax = null; x.firstSampleAt = null;
     }
     function validSession() {
       if (!p || !x || !live(false)) return false;
@@ -465,20 +487,37 @@
       if (!num(pos) || !num(d) || pos < 0 || d <= 0 || pos > d + 1 || !num(rate) || rate <= 0 || rate > 2 ||
           (typeof document !== 'undefined' && document.hidden)) { resetSample(); return; }
       var t = now(), old = x.prev;
+      if (x.durationRef === null) { x.durationRef = d; x.durationMax = d; x.firstSampleAt = t; }
+      // Контейнер может уточнять duration. Сравнение с фиксированной опорой исключает накопительный дрейф.
+      var tolerance = Math.max(1, Math.min(5, x.durationRef * 0.001));
+      if (Math.abs(d - x.durationRef) > tolerance) {
+        var priorDuration = x.durationRef;
+        if (mode === 'video' && !x.confirmed && t - x.firstSampleAt <= 10000 && t >= x.firstSampleAt) {
+          // При стартовом уточнении метаданных ничего не переносим между длительностями.
+          var first = x.firstSampleAt;
+          resetEvidence(); x.durationRef = d; x.durationMax = d; x.firstSampleAt = first;
+          x.prev = { t: t, pos: pos, d: d, rate: rate };
+          diag('duration_rebased', { before: Math.round(priorDuration * 1000) / 1000, after: Math.round(d * 1000) / 1000 });
+          return;
+        }
+        stop('duration_changed', { before: Math.round(priorDuration * 1000) / 1000, after: Math.round(d * 1000) / 1000 }); return;
+      }
+      x.durationMax = Math.max(x.durationMax, d);
       if (old && t === old.t && pos === old.pos) return;
       x.prev = { t: t, pos: pos, d: d, rate: rate };
-      if (!old) return;
-      if (old.d !== d) { stop('duration_changed'); return; }
-      if (old.rate !== rate) return;
+      if (!old || old.rate !== rate) return;
       var wall = (t - old.t) / 1000, delta = pos - old.pos;
       if (wall <= 0 || wall > 3 || delta <= 0 || delta > wall * rate + 0.25) return;
       var played = Math.min(delta, wall * rate);
-      if (!addCoverage(old.pos, old.pos + played)) { stop('coverage_limit'); return; }
+      // Интервал наблюдаемого движения не обрезаем по wall: это создаёт микродыры
+      // на каждом timeupdate. Неподтверждённый избыток вычитаем из объединённого покрытия.
+      addCoverage(old.pos, pos);
+      x.coverageDebt += delta - played;
       if (!p.started) { p.started = true; diag('playback_started', { proof: mode }); }
       x.seconds += played; x.wall += Math.min(wall, played / rate);
-      var covered = 0; x.ranges.forEach(function (r) { covered += r[1] - r[0]; });
+      var covered = coveredSeconds();
       var enough = x.seconds >= 60 && x.wall >= 60 && covered >= 60;
-      var complete = enough && pos / d >= 0.85 && covered >= d * 0.8;
+      var complete = enough && pos / x.durationMax >= 0.85 && covered >= x.durationMax * 0.8;
       if ((!x.confirmed && enough) || (!x.complete && complete)) {
         // Один сигнал на фильм/сериал; повтор того же эпизода не обновляет вес/дату.
         var oldRec = contextStore(p.ctx, 'viewed', {})[p.k];
@@ -521,7 +560,7 @@
         if (x.video) { sampleVideo(); return; }
         if (list.length === 1) {
           // Никогда не суммируем два разных канала измерения.
-          if (x.mode === 'timeline') { x.seconds = 0; x.wall = 0; x.ranges = []; }
+          if (x.mode === 'timeline') resetEvidence();
           if (bindVideo(list[0])) sampleVideo();
           return;
         }
