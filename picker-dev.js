@@ -139,6 +139,49 @@
     }
     return type ? keyOf(type, id) : null;
   }
+  // F-ISO1: только для пассивных списков Lampa. Не ослабляет familyMediaKey
+  // и не меняет typeOf/типизацию кандидатов. При конфликте/неполноте — отказ.
+  function familyHistoryKey(card) {
+    if (!card || card.source !== 'tmdb') return null;
+    var date = function (v) { return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && isFinite(Date.parse(v)) && new Date(v).toISOString().slice(0, 10) === v; };
+    var filled = function (v) { return v !== undefined && v !== null && v !== ''; };
+    var text = function (v) { return typeof v === 'string' && !!v.trim(); };
+    var count = function (v) { return typeof v === 'number' && isFinite(v) && v >= 0 && Math.floor(v) === v; };
+    var type = null, fields = [card.method, card.media_type, card.type];
+    for (var i = 0; i < fields.length; i++) {
+      var v = fields[i];
+      if (!filled(v)) continue;
+      if ((v !== 'movie' && v !== 'tv') || (type && type !== v)) return null;
+      type = v;
+    }
+    var hasMovie = filled(card.release_date), hasTv = filled(card.first_air_date) || filled(card.original_name) ||
+      filled(card.number_of_seasons) || filled(card.number_of_episodes) || filled(card.seasons) || filled(card.episode_run_time);
+    if ((hasMovie && hasTv) || (type === 'movie' && hasTv) || (type === 'tv' && hasMovie)) return null;
+    if (!type) {
+      if (date(card.first_air_date) && (text(card.original_name) ||
+          (count(card.number_of_seasons) && count(card.number_of_episodes) && card.number_of_episodes > 0) ||
+          (isArray(card.seasons) && card.seasons.length > 0))) type = 'tv';
+      else if (date(card.release_date) && !hasTv && (text(card.original_title) || text(card.title))) type = 'movie';
+      else return null;
+    }
+    var k = familyMediaKey({ source: card.source, id: card.id, method: type });
+    // Взрослый сборщик должен видеть ровно тот же ключ; не меняем его эвристику.
+    return k && keyOf(typeOf(card), card.id) === k ? k : null;
+  }
+  // Неоднозначный дубль того же числового ID блокирует доказательство.
+  // Однозначный другой тип в том же namespace не является дублем.
+  function familyHistoryMatch(list, k) {
+    if (!isArray(list)) return null;
+    var id = k.split(':')[1], hit = null;
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if (!c || String(c.id) !== id) continue;
+      var ck = familyHistoryKey(c);
+      if (!ck || (ck === k && hit)) return null;
+      if (ck === k) hit = c;
+    }
+    return hit;
+  }
   function familyViewValid(rec, k) {
     return familyRecord(rec) && rec.v === 1 && familyMediaKey(rec.card) === k &&
       typeof rec.t === 'number' && isFinite(rec.t) && rec.t > 0 && rec.t <= now() &&
@@ -153,6 +196,7 @@
       return familyRecord(r) && r.v === 1 && /^[a-z]+:[1-9][0-9]*$/.test(k) &&
         (k.indexOf('movie:') === 0 || k.indexOf('tv:') === 0) && hasAnswer(AGE_ITEMS, r.age) &&
         typeof r.t === 'number' && isFinite(r.t) && r.t > 0 && r.t <= now() && typeof r.complete === 'boolean' &&
+        (r.journalId === undefined || (typeof r.journalId === 'number' && isFinite(r.journalId) && r.journalId > 0 && r.journalId <= r.t)) &&
         familyRecord(r.entries) && Object.keys(r.entries).length > 0 && Object.keys(r.entries).every(function (ft) {
           return (ft === 'history' || ft === 'continued') && typeof r.entries[ft] === 'string' && /^[0-9]+:[0-9]+:[0-9]+$/.test(r.entries[ft]);
         });
@@ -180,8 +224,25 @@
   function familyRevokePassive(k) {
     try {
       if (!k) return;
-      var owner = familyOwner(), map = familyPassiveRead(owner);
-      if (Object.prototype.hasOwnProperty.call(map, k)) { delete map[k]; familyPassiveSave(owner, map); }
+      var owner = familyOwner(), map = familyPassiveRead(owner), rec = map[k];
+      if (Object.prototype.hasOwnProperty.call(map, k)) {
+        delete map[k]; familyPassiveSave(owner, map);
+        // Пишем в исходный журнал только если он ещё существует и содержит
+        // соответствующее доказательство; не приписываем событие чужому подбору.
+        try {
+          var journals = Journal.list();
+          for (var i = 0; i < journals.length; i++) {
+            var j = journals[i];
+            if (j.id === rec.journalId && isArray(j.actions) && j.actions.some(function (a) {
+              return a.act === 'family_watch' && a.k === k && a.age === rec.age && a.why === 'iso_created';
+            })) {
+              Journal.action(j, 'family_watch', null, { k: k, age: rec.age, why: 'iso_revoked', cause: 'outside_launch' });
+              break;
+            }
+          }
+        } catch (e) {}
+        log('family iso revoked', k, 'outside_launch');
+      }
     } catch (e) { log('family watch revoke', e); }
   }
   // История до открытия карточки: при неясности ничего не вычитаем из взрослого вкуса.
@@ -195,7 +256,7 @@
         for (var j = 0; j < a.length; j++) {
           var c = a[j];
           if (!c || c.id === undefined || c.id === null) return false;
-          if (String(c.id) === String(id) && (!familyMediaKey(c) || familyMediaKey(c) === k)) return false;
+          if (String(c.id) === String(id) && (!familyHistoryKey(c) || familyHistoryKey(c) === k)) return false;
         }
       }
       return true;
@@ -222,15 +283,15 @@
       try {
         var list = Lampa.Favorite.get({ type: ft });
         if (!isArray(list)) return;
-        var hits = list.filter(function (c) { return familyMediaKey(c) === k && keyOf(typeOf(c), c.id) === k; });
-        if (hits.length !== 1) return;
-        var fp = familyHistoryFingerprint(hits[0]);
+        var hit = familyHistoryMatch(list, k);
+        if (!hit) return;
+        var fp = familyHistoryFingerprint(hit);
         if (fp) out[ft] = fp;
       } catch (e) {}
     });
     return out;
   }
-  function familyRecordView(ctx, card, seconds, complete, isolate) {
+  function familyRecordView(ctx, card, seconds, complete, isolate, journalId) {
     if (!familyContextLive(ctx)) throw new Error('family_context');
     var k = familyMediaKey(card), rec = { v: 1, t: now(), card: card, seconds: seconds, complete: !!complete };
     if (!k || !familyViewValid(rec, k)) throw new Error('family_watch_invalid');
@@ -240,14 +301,24 @@
     map[k] = rec; trimMap(map, 500);
     contextSave(ctx, 'viewed', map);
     // Не скрываем прежнюю взрослую историю. Только наблюдение, начатое с чистой карточки.
-    if (isolate) {
+    if (!isolate) return 'iso_ineligible';
+    // Ошибка доказательной карты не отменяет уже подтверждённый семейный просмотр.
+    try {
       var entries = familyObservedHistory(k);
-      if (Object.keys(entries).length) {
-        var passive = familyPassiveRead(ctx.owner);
-        passive[k] = { v: 1, t: rec.t, age: ctx.age, complete: !!complete, entries: entries };
-        familyPassiveSave(ctx.owner, passive);
+      if (!Object.keys(entries).length) return 'iso_no_unique_history';
+      var passive = familyPassiveRead(ctx.owner), prior = passive[k];
+      // Не перепривязываем изменённый отпечаток при достижении полного просмотра.
+      // Старые доказательства других сеансов также не перезаписываем автоматически.
+      if (prior) {
+        if (prior.age !== ctx.age || prior.journalId !== journalId || journalId === undefined ||
+            Object.keys(prior.entries).some(function (ft) { return entries[ft] !== prior.entries[ft]; })) return 'iso_existing_or_changed';
+        entries = prior.entries;
       }
-    }
+      passive[k] = { v: 1, t: rec.t, age: ctx.age, complete: rec.complete, entries: entries };
+      if (typeof journalId === 'number' && isFinite(journalId) && journalId > 0 && journalId <= rec.t) passive[k].journalId = journalId;
+      familyPassiveSave(ctx.owner, passive);
+      return prior ? 'iso_retained' : 'iso_created';
+    } catch (e) { return 'iso_storage_error'; }
   }
 
   // F-WATCH2: контекст открытой семейной карточки и локальная телеметрия Lampa.
@@ -255,6 +326,7 @@
   // не доказывают локальный просмотр: upstream не передаёт received в событие update.
   var familyPlayback = (function () {
     var installed = false, attempted = false, p = null, x = null, timer = null, seq = 0;
+    var familyWork = null, outsideWork = null;
     var WAIT = 30 * 60 * 1000;
     function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
     function obj(o) { return familyRecord(o); }
@@ -439,9 +511,37 @@
         var raw = Lampa.Storage.get(name, {}); if (typeof raw === 'string') raw = JSON.parse(raw);
         if (!obj(raw) || Object.keys(raw).length > 10000) return null;
         var out = Object.create(null);
-        each(raw, function (r, k) { var v = position(r); if (hashOf(k) && v) out[k] = v.pos; });
+        each(raw, function (r, k) { if (hashOf(k)) out[k] = obj(r) && num(r.time) && r.time >= 0 && !(r.time === 0 && Number(r.percent) > 0) ? r.time : null; });
         return out;
       } catch (e) { return null; }
+    }
+    function priorCardProgress(it, baseline) {
+      // Дополнительный локальный барьер: известные хеши названий и last episode.
+      // Не угадываем произвольные хеши; точный hash текущего плеера проверяется отдельно.
+      if (!baseline) return 'baseline_unavailable';
+      try {
+        var c = it.c.card || {}, names = uniq([c.original_title, c.original_name, c.title, c.name, it.c.title].filter(function (v) {
+          return typeof v === 'string' && !!v;
+        }));
+        if (!names.length || !Lampa.Utils || typeof Lampa.Utils.hash !== 'function') return 'baseline_unavailable';
+        var last = {};
+        if (it.type === 'tv') {
+          last = Lampa.Storage.get('online_watched_last', {});
+          if (typeof last === 'string') last = JSON.parse(last);
+          if (!obj(last)) return 'baseline_unavailable';
+        }
+        for (var i = 0; i < names.length; i++) {
+          var h = hashOf(Lampa.Utils.hash(names[i]));
+          if (!h) return 'baseline_unavailable';
+          if (own(baseline, h) && baseline[h] !== 0) return 'prior_timeline';
+          if (own(last, h) && last[h] && (last[h].episode || last[h].season)) return 'prior_series_progress';
+          if (it.type === 'tv') for (var ep = 1; ep <= 3; ep++) {
+            var eh = hashOf(Lampa.Utils.hash([1, '', ep, names[i]].join('')));
+            if (!eh || (own(baseline, eh) && baseline[eh] !== 0)) return eh ? 'prior_timeline' : 'baseline_unavailable';
+          }
+        }
+        return null;
+      } catch (e) { return 'baseline_unavailable'; }
     }
     function arm(it, ctx, activity, journal) {
       stop('new_card');
@@ -450,15 +550,32 @@
       var k = familyMediaKey(card);
       if (!k || k !== it.k || it.id !== it.c.id || it.type !== it.c.type) return;
       var token = String(now()) + ':' + (++seq) + ':' + String(Math.random());
+      var baseline = snapshot();
+      var isoReason = !familyNoPriorHistory(k, it.id) ? 'prior_history_or_unknown' : priorCardProgress(it, baseline);
       p = { ctx: { owner: ctx.owner, age: ctx.age }, k: k, card: card, token: token, t: now(), active: null,
-        baseline: snapshot(), isolate: familyNoPriorHistory(k, it.id), started: false, journal: journal, notes: 0 };
+        baseline: baseline, isolate: !isoReason, isoReason: isoReason, started: false, journal: journal, notes: 0 };
       activity.pickerFamilySession = token;
-      diag('armed'); timer = setInterval(poll, 1000);
+      diag('armed'); if (isoReason) diag('iso_blocked', { cause: isoReason });
+      timer = setInterval(poll, 1000);
     }
     function outside(data) {
-      // Любой достоверно идентифицированный несвязанный запуск делает прошлую пассивную изоляцию неоднозначной.
+      // Только независимый локальный запуск, не повторный ready семейного work.
+      if (!obj(data) || data === familyWork || data.iptv || data.tv) return false;
       var a = identity(active()), b = identity(data), k = b.k || a.k;
-      if (k && !a.bad && !b.bad && agrees(active(), k) && agrees(data, k)) familyRevokePassive(k);
+      if (k && !a.bad && !b.bad && agrees(active(), k) && agrees(data, k)) { familyRevokePassive(k); return true; }
+      return false;
+    }
+    function outsidePoll() {
+      // Общий fallback для форков с playdata, но без надёжных событий create/ready.
+      // Не суммирует прогресс и не отменяет изоляцию текущего семейного work.
+      try {
+        if (p) return;
+        if (!opened()) { familyWork = null; outsideWork = null; return; }
+        var work = playerData();
+        if (obj(work) && work !== familyWork && work !== outsideWork) {
+          if (outside(work)) outsideWork = work;
+        }
+      } catch (e) {}
     }
     function validData(data) { return obj(data) && !data.iptv && !data.tv && agrees(data, p.k) &&
       (identity(active()).k === p.k || identity(data).k === p.k); }
@@ -468,10 +585,16 @@
       var tl = obj(data.timeline) ? data.timeline : null, hash = tl ? hashOf(tl.hash) : null;
       var old = tl ? position(tl) : null;
       // Не нейтрализуем взрослую историю при прежнем тайм-коде, даже если его не было в Favorite.
-      if ((old && old.pos > 0) || (hash && p.baseline && p.baseline[hash] > 0)) p.isolate = false;
+      if (p.isolate) {
+        var isoReason = !p.baseline || !hash ? 'timeline_identity_unavailable' :
+          (old && old.pos > 0) || (own(p.baseline, hash) && p.baseline[hash] !== 0) ||
+          (tl && (!num(tl.time) || tl.time !== 0 || Number(tl.percent) > 0)) ? 'prior_or_unknown_timeline' : null;
+        if (isoReason) { p.isolate = false; p.isoReason = isoReason; diag('iso_blocked', { cause: isoReason }); }
+      }
       x = { data: data, ready: !!eventReady, tl: tl, hash: hash, video: null, mode: null,
         prev: null, seconds: 0, wall: 0, ranges: [], coverageDebt: 0, durationRef: null, durationMax: null, firstSampleAt: null, confirmed: false, complete: false,
         stats: { samples: 0, first: null, last: null, maxGap: 0, hiddenWall: 0, forward: 0, reasons: Object.create(null) } };
+      familyWork = data; outsideWork = null;
       diag('player_bound'); return true;
     }
     function create(e) {
@@ -480,7 +603,7 @@
       if (!newSession(data, false) && p) stop('create_rejected');
     }
     function ready(data) {
-      if (!p) return;
+      if (!p) { outside(data); return; }
       if (x && x.data !== data) { stop('stale_ready'); return; }
       if (!x && !newSession(data, true)) return;
       if (!live(false) || !validData(data)) { stop('ready_rejected'); return; }
@@ -602,7 +725,10 @@
         // Один сигнал на фильм/сериал; повтор того же эпизода не обновляет вес/дату.
         var oldRec = contextStore(p.ctx, 'viewed', {})[p.k];
         var newRecord = !oldRec || (!oldRec.complete && complete);
-        if (newRecord) familyRecordView(p.ctx, p.card, x.seconds, complete, p.isolate && mode === 'video');
+        if (newRecord) {
+          var iso = familyRecordView(p.ctx, p.card, x.seconds, complete, p.isolate && mode === 'video', p.journal && p.journal.id || undefined);
+          diag(iso, { cause: p.isoReason || (mode !== 'video' ? 'no_local_video_proof' : undefined) });
+        }
         x.confirmed = true; x.complete = complete;
         diag(complete ? 'complete' : 'partial', { proof: mode, seconds: Math.floor(x.seconds), covered: Math.floor(covered), recorded: newRecord });
       }
@@ -682,11 +808,12 @@
         var pl = Lampa.Player.listener;
         if (pl && pl.follow) {
           pl.follow('create', create); pl.follow('ready', ready);
-          pl.follow('destroy', function () { stop('player_closed'); }); pl.follow('external', external);
+          pl.follow('destroy', function () { stop('player_closed'); familyWork = null; outsideWork = null; }); pl.follow('external', external);
         } else if (typeof Lampa.Player.playdata !== 'function') return;
         if (Lampa.Timeline && Lampa.Timeline.listener && Lampa.Timeline.listener.follow) Lampa.Timeline.listener.follow('update', timelineUpdate);
         if (Lampa.Storage && Lampa.Storage.listener && Lampa.Storage.listener.follow) Lampa.Storage.listener.follow('change', function () { if (p && !familyContextLive(p.ctx)) stop('profile_changed'); });
         installed = true;
+        if (typeof Lampa.Player.playdata === 'function') setInterval(outsidePoll, 2000);
       } catch (e) { stop(); }
     }
     return { install: install, arm: arm, stop: stop };
@@ -2151,15 +2278,24 @@
     }
 
     each(SIGNALS, function (sig, ft) {
-      var list = favList(ft), passiveList = ft === 'history' || ft === 'continued', counts = {};
-      if (passiveList && Object.keys(familyPassive).length) list.forEach(function (c) {
-        var k = familyMediaKey(c); if (k) counts[k] = (counts[k] || 0) + 1;
-      });
+      var list = favList(ft), passiveList = ft === 'history' || ft === 'continued', matches = {};
+      if (passiveList && Object.keys(familyPassive).length) {
+        // Индекс только интересующих ID, один проход по списку даже при 500 доказательствах.
+        var wanted = Object.create(null), grouped = Object.create(null);
+        each(familyPassive, function (r, k) { if (r.entries[ft]) wanted[k.split(':')[1]] = true; });
+        for (var mi = 0; mi < list.length; mi++) {
+          var mc = list[mi], mid = mc && String(mc.id);
+          if (mid && wanted[mid]) (grouped[mid] || (grouped[mid] = [])).push(mc);
+        }
+        each(familyPassive, function (r, k) {
+          if (r.entries[ft]) matches[k] = familyHistoryMatch(grouped[k.split(':')[1]] || [], k);
+        });
+      }
       for (var i = 0; i < list.length; i++) {
         var card = list[i];
         var s = sig;
-        var fkFamily = passiveList ? familyMediaKey(card) : null;
-        var proof = fkFamily && counts[fkFamily] === 1 && fkFamily === keyOf(typeOf(card), card.id) && familyPassive[fkFamily];
+        var fkFamily = passiveList && card ? keyOf(typeOf(card), card.id) : null;
+        var proof = fkFamily && matches[fkFamily] === card && familyPassive[fkFamily];
         if (proof && proof.entries[ft] && proof.entries[ft] === familyHistoryFingerprint(card)) {
           // Сохраняем флаги исключений, но не обучаем взрослый вкус пассивной семейной историей.
           put(card, 0, ft);
