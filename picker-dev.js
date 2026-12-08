@@ -156,11 +156,15 @@
     }
     var hasMovie = filled(card.release_date), hasTv = filled(card.first_air_date) || filled(card.original_name) ||
       filled(card.number_of_seasons) || filled(card.number_of_episodes) || filled(card.seasons) || filled(card.episode_run_time);
+    var strongTv = date(card.first_air_date) && (text(card.original_name) ||
+      (count(card.number_of_seasons) && count(card.number_of_episodes) && card.number_of_episodes > 0) ||
+      (isArray(card.seasons) && card.seasons.length > 0));
+    // F-ISO1A: Lampa может дублировать дату сериала в release_date.
+    // Только точная валидная дата и независимые сериальные признаки; movie не допускается.
+    if (strongTv && hasMovie && type !== 'movie' && card.release_date === card.first_air_date) hasMovie = false;
     if ((hasMovie && hasTv) || (type === 'movie' && hasTv) || (type === 'tv' && hasMovie)) return null;
     if (!type) {
-      if (date(card.first_air_date) && (text(card.original_name) ||
-          (count(card.number_of_seasons) && count(card.number_of_episodes) && card.number_of_episodes > 0) ||
-          (isArray(card.seasons) && card.seasons.length > 0))) type = 'tv';
+      if (strongTv) type = 'tv';
       else if (date(card.release_date) && !hasTv && (text(card.original_title) || text(card.title))) type = 'movie';
       else return null;
     }
@@ -277,6 +281,34 @@
       return raw.length + ':' + a + ':' + b;
     } catch (e) { return null; }
   }
+  // F-ISO1A: узкая проекция подтверждённых полей нормализации Lampa.
+  // Не сортируем ключи и не отбрасываем прочие метаданные. Не изменяем объект Lampa.
+  function familyHistoryProjection(card, k, keepStyle, keepDate) {
+    if (!k || familyHistoryKey(card) !== k) return null;
+    var params = card.params, style = params && params.style;
+    var defaultStyle = familyRecord(params) && Object.keys(params).length === 1 &&
+      familyRecord(style) && Object.keys(style).length === 1 && style.name === 'default';
+    var duplicateDate = k.indexOf('tv:') === 0 && typeof card.release_date === 'string' &&
+      card.release_date === card.first_air_date;
+    var out = {};
+    Object.keys(card).forEach(function (name) {
+      if ((name === 'params' && defaultStyle && !keepStyle) || (name === 'release_date' && duplicateDate && !keepDate)) return;
+      Object.defineProperty(out, name, { value: card[name], enumerable: true, configurable: true, writable: true });
+    });
+    return out;
+  }
+  function familyHistoryProofMatches(card, k, expected) {
+    if (!expected || familyHistoryKey(card) !== k) return false;
+    if (familyHistoryFingerprint(card) === expected) return true;
+    var projected = familyHistoryProjection(card, k);
+    if (projected && familyHistoryFingerprint(projected) === expected) return true;
+    // Старое доказательство могло уже содержать одно из двух служебных полей.
+    if (projected && k.indexOf('tv:') === 0 && card.params && card.release_date) {
+      return familyHistoryFingerprint(familyHistoryProjection(card, k, true, false)) === expected ||
+        familyHistoryFingerprint(familyHistoryProjection(card, k, false, true)) === expected;
+    }
+    return false;
+  }
   function familyObservedHistory(k) {
     var out = {};
     ['history', 'continued'].forEach(function (ft) {
@@ -285,7 +317,7 @@
         if (!isArray(list)) return;
         var hit = familyHistoryMatch(list, k);
         if (!hit) return;
-        var fp = familyHistoryFingerprint(hit);
+        var fp = familyHistoryFingerprint(familyHistoryProjection(hit, k));
         if (fp) out[ft] = fp;
       } catch (e) {}
     });
@@ -311,7 +343,11 @@
       // Старые доказательства других сеансов также не перезаписываем автоматически.
       if (prior) {
         if (prior.age !== ctx.age || prior.journalId !== journalId || journalId === undefined ||
-            Object.keys(prior.entries).some(function (ft) { return entries[ft] !== prior.entries[ft]; })) return 'iso_existing_or_changed';
+            Object.keys(prior.entries).some(function (ft) {
+              if (!entries[ft]) return true;
+              var hit = familyHistoryMatch(Lampa.Favorite.get({ type: ft }), k);
+              return !hit || !familyHistoryProofMatches(hit, k, prior.entries[ft]);
+            })) return 'iso_existing_or_changed';
         entries = prior.entries;
       }
       passive[k] = { v: 1, t: rec.t, age: ctx.age, complete: rec.complete, entries: entries };
@@ -2296,7 +2332,7 @@
         var s = sig;
         var fkFamily = passiveList && card ? keyOf(typeOf(card), card.id) : null;
         var proof = fkFamily && matches[fkFamily] === card && familyPassive[fkFamily];
-        if (proof && proof.entries[ft] && proof.entries[ft] === familyHistoryFingerprint(card)) {
+        if (proof && proof.entries[ft] && familyHistoryProofMatches(card, fkFamily, proof.entries[ft])) {
           // Сохраняем флаги исключений, но не обучаем взрослый вкус пассивной семейной историей.
           put(card, 0, ft);
           continue;
