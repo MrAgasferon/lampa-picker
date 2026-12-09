@@ -855,6 +855,203 @@
     return { install: install, arm: arm, stop: stop };
   })();
 
+  // F-WATCH3-DIAG: temporary DEV observation only. No attribution, no writes to Lampa progress.
+  var familyProgressProbe = (function () {
+    var s = null, timer = null, installed = false, LIMIT = 30 * 60 * 1000;
+    function obj(v) { return familyRecord(v); }
+    function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+    function read(name) {
+      try {
+        var r = Lampa.Storage.get(name, {});
+        if (typeof r === 'string') r = JSON.parse(r);
+        if (obj(r) && Object.keys(r).length <= 10000) return r;
+      } catch (e) {}
+      return null;
+    }
+    function number(v) {
+      if (typeof v === 'string' && /^\d{1,16}(?:\.\d{1,6})?$/.test(v)) v = Number(v);
+      return typeof v === 'number' && isFinite(v) && v >= 0 && v <= 9007199254740991 ? Math.round(v * 1000) / 1000 : null;
+    }
+    function fields(r) {
+      if (!obj(r)) return null;
+      var out = {};
+      ['time','duration','percent','updated','season','episode','season_number','episode_number','id','show_id'].forEach(function (k) {
+        if (own(r,k)) out[k] = number(r[k]);
+      });
+      return out;
+    }
+    function hash(v) {
+      return (typeof v === 'number' || typeof v === 'string') && /^[a-zA-Z0-9_-]{1,128}$/.test(String(v)) ? String(v) : null;
+    }
+    function alias(h) {
+      h = hash(h); if (!h || !s) return null;
+      if (!own(s.alias, h)) {
+        if (s.aliasCount >= 100) return null;
+        s.alias[h] = 'h' + (++s.aliasCount);
+      }
+      return s.alias[h];
+    }
+    function hint(h, label) {
+      var a = alias(h); if (!a) return;
+      var hints = s.report.hints[a] || (s.report.hints[a] = []);
+      if (hints.indexOf(label) < 0 && hints.length < 20) hints.push(label);
+    }
+    function seedHints(it) {
+      var c = it.c.card || {}, names = [];
+      [c.original_title,c.original_name,c.title,c.name,it.c.title].forEach(function (n) {
+        if (typeof n === 'string' && n && names.indexOf(n) < 0) names.push(n);
+      });
+      s.names = names;
+      names.forEach(function (n,i) {
+        try {
+          hint(Lampa.Utils.hash(n), 'title_' + i);
+          if (it.type === 'tv') for (var ep=1; ep<=3; ep++) hint(Lampa.Utils.hash([1,'',ep,n].join('')), 's1e'+ep+'_title_'+i);
+        } catch(e) {}
+      });
+    }
+    function sources() {
+      var list = ['file_view','online_watched_last'];
+      try {
+        var n = Lampa.Timeline && Lampa.Timeline.filename && Lampa.Timeline.filename();
+        if (typeof n === 'string' && /^file_view(?:_[a-zA-Z0-9_-]{1,128})?$/.test(n) && list.indexOf(n) < 0) list.push(n);
+      } catch(e) {}
+      return list;
+    }
+    function sourceLabel(name) { return name === 'file_view' || name === 'online_watched_last' ? name : 'file_view_current_profile'; }
+    function snapshot() {
+      var result = Object.create(null);
+      sources().forEach(function (name) {
+        var raw = read(name), data = null;
+        if (raw) {
+          data = Object.create(null);
+          Object.keys(raw).forEach(function (k) { if (hash(k)) data[k] = fields(raw[k]); });
+        }
+        result[name] = data;
+      });
+      return result;
+    }
+    function elapsed() { return Math.max(0, Math.round((now()-s.t)/1000)); }
+    function live() { return s && familyContextLive(s.ctx) && Journal.list().indexOf(s.journal) >= 0; }
+    function safeType(v) { return ['movie','tv','tmdb','iptv','Scripted','Reality','Documentary','News','Talk Show','Miniseries','Video'].indexOf(v) >= 0 ? v : null; }
+    function shape(v, depth) {
+      if (!obj(v)) return null;
+      var o = {};
+      ['id','show_id','season','episode','season_number','episode_number'].forEach(function(k) { if(own(v,k)) o[k]=number(v[k]); });
+      ['source','type','method','media_type'].forEach(function(k) { if(own(v,k)) o[k]=safeType(v[k]); });
+      if (own(v,'component') && typeof v.component === 'string' && /^[a-zA-Z0-9_-]{1,48}$/.test(v.component)) o.component=v.component;
+      if (own(v,'hash')) { o.hash=alias(v.hash); if(o.hash) hint(v.hash,'event_hash'); }
+      if (v.timeline && obj(v.timeline)) { o.timeline=fields(v.timeline); o.timeline.hash=alias(v.timeline.hash); if(o.timeline.hash) hint(v.timeline.hash,'player_timeline'); }
+      if (v.road && obj(v.road)) o.road=fields(v.road);
+      if (depth>0) ['card','movie','data','object'].forEach(function(k){ if(obj(v[k])) o[k]=shape(v[k],depth-1); });
+      return o;
+    }
+    function active() { try { return Lampa.Activity.active(); } catch(e) { return null; } }
+    function marker(name, e) {
+      if (!s) return;
+      var r=s.report, count=(r.events[name]||0)+1; r.events[name]=count;
+      if (r.markers.length>=32 || (name==='timeline_update' && count>6)) return;
+      r.markers.push({sec:elapsed(),event:name,active:shape(active(),1),payload:shape(e,2)});
+    }
+    function changeHints(data) {
+      var last=data.online_watched_last;
+      if(!last) return;
+      s.names.forEach(function(n,i){
+        try {
+          var r=last[String(Lampa.Utils.hash(n))];
+          if(r && r.season>0 && r.episode>0 && r.season<=10000 && r.episode<=100000 && Math.floor(r.season)===r.season && Math.floor(r.episode)===r.episode) {
+            hint(Lampa.Utils.hash([r.season,'',r.episode,n].join('')), 'last_s'+r.season+'e'+r.episode+'_title_'+i);
+          }
+        } catch(e) {}
+      });
+    }
+    function sample() {
+      var cur=snapshot(), r=s.report;
+      changeHints(cur);
+      try {
+        var player=Lampa.Player, work=player && player.playdata && player.playdata();
+        r.playerOpened=!!(player && player.opened && player.opened());
+        if(obj(work)) { if(!r.firstWork) r.firstWork=shape(work,1); r.lastWork=shape(work,1); }
+      } catch(e) {}
+      Object.keys(cur).forEach(function(name){
+        var before=s.baseline[name], prev=s.previous[name], current=cur[name], label=sourceLabel(name);
+        r.stores[label]={baseline:before ? Object.keys(before).length : null, current:current ? Object.keys(current).length : null, known:[]};
+        Object.keys(s.alias).forEach(function(k){
+          var a=s.alias[k], hints=r.hints[a];
+          if(hints && r.stores[label].known.length<24 && ((before && own(before,k)) || (current && own(current,k))))
+            r.stores[label].known.push({hash:a,baseline:before && own(before,k)?before[k]:null,current:current && own(current,k)?current[k]:null});
+        });
+        if(!current || !before || !prev) { if(!before || !prev || !current) r.incompleteSnapshot=true; return; }
+        var keys=Object.keys(prev).concat(Object.keys(current).filter(function(k){return !own(prev,k);}));
+        keys.forEach(function(k){
+          var old=own(prev,k)?prev[k]:null, v=own(current,k)?current[k]:null;
+          if(JSON.stringify(old)===JSON.stringify(v)) return;
+          var a=alias(k), changeKey=label+':'+a, item=s.changes[changeKey];
+          if(!a || (!item && r.changes.length>=24)) { r.droppedChanges++; return; }
+          if(!item) {
+            item={store:label,hash:a,baseline:own(before,k)?before[k]:null,first:v,firstSec:elapsed(),last:v,lastSec:elapsed(),count:0,maxTime:null,maxPercent:null};
+            s.changes[changeKey]=item; r.changes.push(item);
+          }
+          item.last=v; item.lastSec=elapsed(); item.count++;
+          if(v && typeof v.time==='number') item.maxTime=Math.max(item.maxTime||0,v.time);
+          if(v && typeof v.percent==='number') item.maxPercent=Math.max(item.maxPercent||0,v.percent);
+        });
+      });
+      s.previous=cur; r.samples++; r.elapsed=elapsed();
+    }
+    function flush() { if(live()) Journal.saveEntry(s.journal); }
+    function stop(why) {
+      if(timer!==null) { clearInterval(timer); timer=null; }
+      if(s) try { if(live()) { sample(); s.report.status=why; flush(); } } catch(e) {}
+      s=null;
+    }
+    function tick() {
+      try {
+        if(!live()) { stop('context_invalid'); return; }
+        if(now()-s.t>LIMIT || now()<s.t) { stop('timeout'); return; }
+        sample(); flush();
+      } catch(e) { stop('probe_error'); }
+    }
+    function onEvent(name,e) {
+      try {
+        if(!live()) { if(s) stop('context_invalid'); return; }
+        marker(name,e);
+        if(name==='timeline_update') return;
+        if(name==='activity') {
+          var a=active();
+          if(a && a.component==='lampa_picker' && s.entered) { stop('return_to_picker'); return; }
+          if(a && a.component==='full') s.entered=true;
+        }
+        tick();
+      } catch(e) { stop('probe_error'); }
+    }
+    function arm(it,ctx,journal) {
+      stop('next_card');
+      if(!installed || !ctx || !familyContextLive(ctx) || !journal || Journal.list().indexOf(journal)<0) return;
+      try {
+        var r={k:it.k,age:ctx.age,status:'observing',elapsed:0,samples:0,events:{},markers:[],hints:{},stores:{},changes:[],droppedChanges:0,incompleteSnapshot:false};
+        s={ctx:{owner:ctx.owner,age:ctx.age},journal:journal,t:now(),alias:Object.create(null),aliasCount:0,changes:Object.create(null),report:r,entered:false};
+        seedHints(it); s.baseline=snapshot(); s.previous=s.baseline;
+        Journal.action(journal,'family_progress_probe',null,{k:it.k,why:'watch3_diag',probe:r});
+        tick(); if(s) timer=setInterval(tick,10000);
+      } catch(e) { stop('probe_error'); }
+    }
+    function install() {
+      if(installed || !DEV) return;
+      try {
+        Lampa.Listener.follow('activity',function(e){ if(e && e.type==='start') onEvent('activity',e); });
+        var pl=Lampa.Player && Lampa.Player.listener;
+        if(pl && pl.follow) ['create','ready','external','destroy'].forEach(function(k){pl.follow(k,function(e){onEvent(k,e);});});
+        var tl=Lampa.Timeline && Lampa.Timeline.listener;
+        if(tl && tl.follow) tl.follow('update',function(e){onEvent('timeline_update',e);});
+        window.addEventListener('focus',function(){onEvent('focus');});
+        window.addEventListener('pagehide',function(){stop('pagehide'); Durable.flushAll();});
+        document.addEventListener('visibilitychange',function(){onEvent(document.hidden?'hidden':'visible');});
+        installed=true;
+      } catch(e) {}
+    }
+    return {install:install,arm:arm,stop:stop};
+  })();
+
   function isDebug() { return !!store('debug', false); }
 
   function log() {
@@ -7183,9 +7380,10 @@
       card: it.c.card || { id: it.id },
       source: 'tmdb'
     };
+    familyProgressProbe.arm(it, ctx, journal);
     if (ctx) familyPlayback.arm(it, ctx, activity, journal);
     else familyPlayback.stop();
-    try { Lampa.Activity.push(activity); } catch (e) { familyPlayback.stop(); throw e; }
+    try { Lampa.Activity.push(activity); } catch (e) { familyProgressProbe.stop('push_error'); familyPlayback.stop(); throw e; }
   }
 
   function openPicker(answers) {
@@ -7336,6 +7534,7 @@
     addMenu();
     addSettings();
     familyPlayback.install();
+    familyProgressProbe.install();
     // Случайная задержка 30–120 с, чтобы запуски у разных пользователей не совпадали
     setTimeout(function () { Cache.init(warmup); }, 30000 + Math.floor(Math.random() * 90000));
     log('ready', VERSION);
